@@ -1,3 +1,4 @@
+/* _DEFAULT_SOURCE: needed for signal() and _exit() on glibc */
 #define _DEFAULT_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,9 +56,14 @@ int main()
   write_uint((unsigned int)pid);
   WRITE_STR("\n");
 
-  sigprocmask(SIG_BLOCK, &block_set, NULL);
+  // Block SIGUSR1 before sleeping so the worker's signal (sent ~2s in)
+  // cannot interrupt sleep() early; it stays pending until we restore the
+  // original mask, at which point it is delivered and the handler runs
+  // deterministically after the full 5s wait instead of racing with it.
+  sigset_t old_set;
+  sigprocmask(SIG_BLOCK, &block_set, &old_set);
   sleep(5); // Wait for 5 seconds before starting the readings
-  sigprocmask(SIG_UNBLOCK, &block_set, NULL);
+  sigprocmask(SIG_SETMASK, &old_set, NULL); // restore original mask, delivering any pending SIGUSR1
 
   int status;
   if (waitpid(pid, &status, 0) == -1)

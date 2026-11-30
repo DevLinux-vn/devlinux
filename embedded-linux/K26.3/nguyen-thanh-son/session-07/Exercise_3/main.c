@@ -1,3 +1,4 @@
+/* _DEFAULT_SOURCE: needed for signal() and _exit() on glibc */
 #define _DEFAULT_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
