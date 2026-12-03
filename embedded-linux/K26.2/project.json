@@ -1,6 +1,14 @@
 {
   "projects": {
-    "nguyen-quoc-viet": "P3"
+    "nguyen-quoc-viet": "P3",
+    "nguyen-hoang-minh-triet": "P1",
+    "tran-danh-quang": "P1",
+    "tang-van-long": "P1",
+    "do-trong-phung": "P1",
+    "dao-minh-duc": "P1",
+    "nguyen-the-anh-1": "P1",
+    "nguyen-quoc-thinh": "P1",
+    "doan-cong-danh": "P1"
   },
   "reviewers": ["DevLinux-vn"]
 }
