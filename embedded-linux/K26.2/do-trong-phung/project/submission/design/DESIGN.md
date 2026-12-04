@@ -1,5 +1,5 @@
 # DESIGN.md — Project 1: IoT Gateway SmartHome
-
+edit
 **Học viên:** Đỗ Trọng Phụng | **Ngày nộp:** 03/12/2026
 ---
 
