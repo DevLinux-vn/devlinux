@@ -7,6 +7,26 @@
 
 ---
 
+## 0. Assumptions / Hardware Prerequisites
+
+Thiết kế này được chốt theo phần cứng thực tế của project. Trước khi triển khai driver và mở PR, cần xác nhận các điều kiện sau:
+
+| Hạng mục | Giả định phần cứng / cấu hình | Điều kiện cần xác nhận |
+|---|---|---|
+| Board | Raspberry Pi 3 Model B | Đúng phiên bản board và sơ đồ chân 40-pin |
+| Wi-Fi | Interface `wlan0` | Chip/driver hỗ trợ AP mode (`nl80211`); kiểm tra bằng `iw list` trước khi triển khai Soft AP |
+| LCD | TFT LCD 2.8 inch, 240×320, controller ST7789, SPI 4-wire | Đây là phần cứng thực tế đang sử dụng; không phải OLED SSD1306/I2C. Xác nhận pinout module, mức logic 3.3V, thứ tự màu RGB/BGR và hướng quét |
+| LCD SPI | SPI0: SCLK GPIO11, MOSI GPIO10, CS GPIO8; DC GPIO25; RESET GPIO24 | Module phải có các chân tương ứng. ST7789 không cần MISO trong luồng ghi pixel thông thường |
+| LCD Backlight | BL/BLK có thể luôn nối nguồn hoặc đưa ra chân điều khiển | Chỉ dùng GPIO12 nếu module thực sự có chân BLK điều khiển được và dòng/mức logic phù hợp |
+| Button | GPIO17, active-low | Nhấn nối GPIO xuống GND; xác nhận pull-up và debounce |
+| LED | GPIO27 | Xác nhận LED rời/module và điện trở hạn dòng, polarity |
+| Relay | GPIO5, GPIO6, GPIO13, GPIO16 | Xác nhận từng kênh active-high hay active-low theo datasheet và đo thực tế; GPIO chỉ điều khiển input module, không cấp tải relay trực tiếp |
+| Logic level | GPIO Raspberry Pi là 3.3V | Không đưa tín hiệu 5V vào GPIO; relay module phải nhận được mức điều khiển 3.3V hoặc cần mạch đệm |
+
+**Design gate phần LCD:** Problem statement có dòng mô tả LCD TFT 240×320 (I2C), trong khi controller ST7789 trên module thực tế giao tiếp SPI. Thiết kế này chọn SPI theo đúng phần cứng đang có. Cần thông báo mentor xác nhận thay đổi giao tiếp/phần cứng trước khi mở PR code; không mô tả ST7789 là thiết bị I2C.
+
+---
+
 ## 1. Kiến trúc tổng thể
 
 ### 1.1. Sơ đồ khối
@@ -123,7 +143,22 @@ typedef struct {
 | `display_thread` | Thread | Hiển thị SSID/IP hoặc SSID Soft AP lên TFT | Worker thứ tư, sau khi `spi_fd` và GPIO DC/RESET sẵn sàng | Khi `running=false`; mỗi chu kỳ render/SPI có deadline hữu hạn | Đọc snapshot `SystemState` dưới mutex; render buffer RGB565 và ghi SPI |
 | `webserver_thread` | Thread | Nhận HTTP request, hiển thị trang cấu hình Wi-Fi và điều khiển relay | Worker thứ năm, sau khi `listen_fd` đã bind/listen | Khi `running=false`; poll tối đa 500ms, client đang xử lý có timeout 2s | Đọc/ghi `SystemState`; gửi yêu cầu Wi-Fi qua mutex/condition variable; điều khiển relay qua FD dùng chung và `relay_fd_mutex` |
 
-**Thứ tự startup cố định:** (1) `main` cài signal handling (ưu tiên `sigwait()` ở main thread) và khởi tạo `state_mutex`, `state_cond`, `relay_fd_mutex`; (2) mở `btn_fd`, `led_fd`, `relay_fd`; (3) mở `spi_fd`, cấu hình DC/RESET; (4) tạo socket, bind/listen; (5) tạo `btn_thread`; (6) tạo `wifi_manager_thread`; (7) tạo `led_thread`; (8) tạo `display_thread`; (9) tạo `webserver_thread`. Chỉ tạo worker sau khi các tài nguyên bắt buộc đã sẵn sàng. Nếu một bước `pthread_create()` thất bại, main đặt `running=false`, broadcast condition variable, đánh thức các worker đã tạo, join đúng các thread đã tạo rồi mới cleanup. Nếu resource bắt buộc không mở được (btn/LED/relay/listen socket), main cleanup các resource đã mở và thoát lỗi. Nếu TFT không sẵn sàng, display được đánh dấu unavailable nhưng các chức năng gateway còn lại vẫn chạy.
+**Thứ tự startup cố định:** (1) `main` cài signal handling (ưu tiên `sigwait()` ở main thread) và khởi tạo `state_mutex`, `state_cond`, `relay_fd_mutex`; (2) mở `btn_fd`, `led_fd`, `relay_fd`; (3) mở `spi_fd`, cấu hình DC/RESET; (4) tạo socket, bind/listen; (5) tạo `btn_thread`; (6) tạo `wifi_manager_thread`; (7) tạo `led_thread`; (8) tạo `display_thread`; (9) tạo `webserver_thread`. Chỉ tạo worker sau khi các tài nguyên bắt buộc đã sẵn sàng. Nếu một bước `pthread_create()` thất bại, main đặt `running=false`, broadcast condition variable, đánh thức các worker đã tạo, join đúng các thread đã tạo rồi mới cleanup. Nếu resource bắt buộc không mở được (btn/LED/relay/listen socket), main cleanup các resource đã mở và thoát lỗi. Nếu TFT không sẵn sàng, đặt `display_available=false` và bỏ qua bước `pthread_create(display_thread)`; các chức năng gateway còn lại vẫn chạy. Khi đó danh sách thread thực tế chỉ có 4 worker; shutdown chỉ join những thread đã tạo thành công.
+
+**Phân loại FD và chính sách khi mở thất bại:**
+
+| FD / resource | Bắt buộc? | Nếu `open()`/khởi tạo thất bại |
+|---|---|---|
+| `btn_fd` (`/dev/gw_btn`) | Có | Không thể thực hiện Smart Config bằng nút vật lý; main ghi `LOG_ERR`, đóng các FD đã mở, destroy mutex/condvar đã khởi tạo và thoát mã lỗi khác 0 |
+| `led_fd` (`/dev/gw_led`) | Có | Không đáp ứng yêu cầu LED trạng thái; main cleanup và thoát mã lỗi khác 0 |
+| `relay_fd` (`/dev/gw_relay`) | Có | Không thể điều khiển 4 relay; main cleanup và thoát mã lỗi khác 0 |
+| `listen_fd` (TCP socket :8080) | Có | Không có giao diện cấu hình/điều khiển; main cleanup và thoát mã lỗi khác 0 |
+| `spi_fd` (`/dev/spidev0.0`) | Không | Retry tối đa 5 lần, mỗi lần cách 1 giây; nếu vẫn lỗi thì đặt `display_available=false`, không tạo `display_thread`, ghi syslog và tiếp tục chạy gateway không có LCD |
+| GPIO DC/RESET/BLK | DC/RESET: có nếu dùng SPI userspace; BLK: tùy module | Nếu không lấy được DC hoặc RESET thì xem display unavailable và bỏ qua display; BLK không có/không điều khiển được thì giữ backlight theo mạch module |
+
+Nếu một FD bắt buộc mở thất bại, không tạo bất kỳ worker nào. Cleanup chỉ đóng những FD có giá trị hợp lệ (`fd >= 0`) và chỉ destroy những mutex/condition variable đã khởi tạo thành công. Khi SPI không sẵn sàng, `spi_fd=-1` và không tạo display worker; không gọi `close(-1)` hoặc `pthread_join()` với thread chưa được tạo. Nếu `pthread_create()` thất bại sau khi đã tạo một số worker, main đặt `running=false`, broadcast, join đúng các worker đã tạo, rồi mới cleanup.
+
+**Quyền sở hữu tài nguyên và buffer:** main là owner của tất cả FD; worker chỉ mượn và không `close()`. `relay_fd_mutex` chỉ serialize các lệnh `ioctl()` của webserver; main không đóng `relay_fd` trong runtime và chỉ close sau khi webserver đã join. `SystemState`, `relay_state[4]`, request Wi-Fi và buffer hiển thị có kích thước cố định; không chia sẻ con trỏ tới buffer tạm giữa các thread.
 
 **FD ownership:** `main` mở `btn_fd`, `led_fd`, `relay_fd`, `spi_fd`, `listen_fd` một lần trước khi tạo worker và là chủ sở hữu vòng đời của các FD này. Worker chỉ mượn FD, không tự `close()`. `main` chỉ đóng FD sau khi mọi worker có thể sử dụng FD đó đã `join()` thành công. `relay_fd` được bảo vệ bởi `relay_fd_mutex` trong toàn bộ thời gian gọi `ioctl()`; main không đóng FD khi webserver còn chạy. `display_thread` không tự mở lại SPI. Với `/dev/spidev0.0`, main retry 5 lần, mỗi lần cách nhau 1 giây; nếu vẫn thất bại, ghi syslog và bật chế độ fallback không màn hình (LED + UART).
 
@@ -257,7 +292,7 @@ Tất cả số GPIO dưới đây là số **BCM**, không phải số chân v�
 - Startup `hostapd`/`dnsmasq` có timeout (ví dụ 10 giây). Nếu service không active đúng hạn, cleanup service khởi động dở và retry có giới hạn.
 - Có thể triển khai bằng `timerfd` + `poll()` hoặc deadline monotonic kết hợp `poll()`; tránh `alarm()` vì signal ảnh hưởng toàn tiến trình.
 - Nếu một bước chuyển mode thất bại, cập nhật trạng thái lỗi và thử đưa giao diện mạng về Soft AP để người dùng có thể cấu hình lại.
-- SSID/password không ghi vào log. File cấu hình Wi-Fi chỉ cho root đọc/ghi (permission `0600`).
+- SSID/password tuyệt đối không ghi vào `printf`, syslog, debug log hoặc HTTP response; response chỉ thông báo đang kết nối/thành công/thất bại. File persistent `/etc/devlinux/wifi.conf` và candidate `/run/devlinux/wpa-candidate.conf` đặt quyền `0600`, owner root; tạo candidate bằng `open(..., O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC, 0600)` và không để file tạm có quyền đọc cho user khác. Sau khi copy password vào candidate config và không còn cần bản plaintext, xóa buffer local/request bằng hàm `secure_zero()` (ghi qua `volatile unsigned char *` để tránh compiler tối ưu bỏ thao tác xóa); không chỉ dựa vào `memset()` thông thường. Candidate file bị xóa khi kết nối thất bại; persistent file chỉ được commit sau khi Station kết nối thành công.
 
 ### 5.5. Vòng lặp chính của `wifi_manager_thread`
 
@@ -348,7 +383,7 @@ Body của request relay chứa trạng thái mong muốn, ví dụ `state=on` h
 ### 6.3. Giao tiếp với driver và Wi-Fi manager
 
 - `main` mở `/dev/gw_relay` đúng một lần lúc startup và giữ `relay_fd` trong suốt vòng đời ứng dụng.
-- Mọi `ioctl(relay_fd, ...)` (cả SET và GET nếu được triển khai) được bảo vệ bằng `relay_fd_mutex`; dù kernel driver cũng nên serialize truy cập nội bộ, mutex userspace giúp quy định thứ tự lệnh trên FD dùng chung. `relay_fd` chỉ được mở một lần trong startup và chỉ được đóng bởi main sau khi webserver đã dừng.
+- `relay_fd` được mở một lần ở startup và không bị thay đổi trong runtime. Chỉ `webserver_thread` gọi `ioctl()` trên FD này; mỗi lệnh `ioctl()` (SET/GET nếu có) phải khóa `relay_fd_mutex` trước lời gọi và unlock ngay sau khi lời gọi kết thúc. Không có thao tác `read()` trên `relay_fd` trong thiết kế này. Main không cần khóa để close vì chỉ close sau khi `webserver_thread` đã join; tuyệt đối không close trong lúc worker còn dùng FD.
 - Relay request: khóa `relay_fd_mutex` → gọi ioctl → unlock `relay_fd_mutex`; nếu ioctl thành công mới khóa `state_mutex`, cập nhật `relay_state[id - 1]`, rồi unlock. Nếu ioctl lỗi thì giữ nguyên trạng thái cũ và trả HTTP 500. Hai mutex không bị giữ đồng thời trong luồng thông thường.
 - **Locking order toàn cục:** nếu một đoạn code thực sự bắt buộc phải giữ đồng thời hai mutex, thứ tự duy nhất là `state_mutex` trước `relay_fd_mutex`; tuyệt đối không lấy theo chiều ngược lại. Thiết kế hiện tại tránh nested locking: snapshot/cập nhật state và ioctl là hai critical section tách biệt, vì vậy không tạo chu trình chờ khóa. Không giữ `state_mutex` trong lúc chờ ioctl hoặc I/O.
 - Khi nhận cấu hình Wi-Fi, webserver không tự chạy lệnh `systemctl`. Nó khóa `state_mutex`, copy SSID/password vào `state.request_wifi.ssid` và `state.request_wifi.password`, đặt `wifi_config_pending=true`, gọi `pthread_cond_signal(&state_cond)`, rồi unlock. `wifi_manager_thread` copy cấu trúc này sang biến local khi thức dậy; webserver không sửa lại vùng request cho đến khi manager đã clear cờ trong critical section.
@@ -363,11 +398,21 @@ Các trang được nhúng dưới dạng hằng chuỗi C, không cần framewo
 
 **Soft AP — form cấu hình Wi-Fi**
 ```html
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gateway Wi-Fi Setup</title>
+</head>
+<body>
 <form method="POST" action="/wifi-config">
   <label>Wi-Fi SSID</label><input name="ssid" maxlength="32" required>
   <label>Password</label><input name="password" type="password" maxlength="64">
   <button type="submit">OK</button>
 </form>
+</body>
+</html>
 ```
 
 **Station — bốn form điều khiển relay** (mẫu dưới đây áp dụng tương tự cho relay 1–4):
@@ -378,7 +423,7 @@ Các trang được nhúng dưới dạng hằng chuỗi C, không cần framewo
 </form>
 ```
 
-Mỗi relay có form riêng với action `/relay/1` đến `/relay/4`. Parser phải decode form và validate `state` trước khi gọi driver. Body tối đa 4096 bytes; timeout client 2 giây mỗi lần đọc và 5 giây tổng request; quá giới hạn trả 413. Form Wi-Fi kiểm tra SSID 1–32 byte và password theo loại bảo mật mạng; trường đầu tiên là SSID (tên Wi-Fi), không phải username.
+Mỗi relay có form riêng với action `/relay/1` đến `/relay/4`. Parser phải decode form và validate `state` trước khi gọi driver. Body tối đa 4096 bytes; timeout client 2 giây mỗi lần đọc và 5 giây tổng request; quá giới hạn trả 413. Form Wi-Fi kiểm tra SSID 1–32 byte và password theo loại bảo mật mạng; trường đầu tiên là SSID (tên Wi-Fi), không phải username. Tất cả HTML đặt `charset=UTF-8` và `viewport` để hiển thị tốt trên điện thoại. `Content-Length` phải tính theo số byte thực tế của response sau khi encode UTF-8 (`strlen()` trên chuỗi UTF-8 trong C trả số byte), không tính số ký tự Unicode. Response luôn có `Connection: close`; không echo SSID/password hoặc nội dung credential trong trang trả về.
 
 ## 7. Đồng bộ hoá & Race Condition
 
@@ -388,7 +433,7 @@ Mỗi relay có form riêng với action `/relay/1` đến `/relay/4`. Parser ph
 | `ssid`, `ip`, `ap_ssid` | `wifi_manager_thread` ghi; `display_thread`, `webserver_thread` đọc | `state_mutex`; thread đọc copy snapshot rồi mở mutex |
 | `relay_state[4]` | `webserver_thread` ghi sau ioctl thành công; `display_thread` đọc | `state_mutex`; ioctl được serialize riêng bởi `relay_fd_mutex`; không update state khi ioctl lỗi |
 | `softap_requested` | `btn_thread` ghi; `wifi_manager_thread` đọc | `state_mutex` + `state_cond` |
-| `wifi_config_pending`, SSID/password yêu cầu mới | `webserver_thread` ghi; `wifi_manager_thread` đọc | `state_mutex` + `state_cond` |
+| `wifi_config_pending`, SSID/password yêu cầu mới | `webserver_thread` ghi; `wifi_manager_thread` đọc | `state_mutex` + `state_cond`; manager kiểm tra predicate trong `while`, copy toàn bộ request sang local và clear flag trong cùng critical section rồi mới unlock; producer chỉ ghi request mới sau khi vùng request đã được giải phóng |
 | `running` | `main` ghi; tất cả thread đọc | `state_mutex` hoặc cơ chế atomic nhất quán |
 | `relay_fd` của `/dev/gw_relay` | `main` mở; duy nhất `webserver_thread` gọi ioctl; `main` đóng sau khi webserver đã join | `relay_fd_mutex` bảo vệ ioctl; FD mở một lần ở startup, giữ đến shutdown. Main không close khi worker còn dùng FD |
 | Chuyển đổi Wi-Fi service | Chỉ `wifi_manager_thread` | Một thread sở hữu thao tác, không cần nhiều thread cùng khóa service |
@@ -421,7 +466,36 @@ Mỗi relay có form riêng với action `/relay/1` đến `/relay/4`. Parser ph
 
 ---
 
-### 7.1. Shutdown sequence khi nhận SIGTERM/SIGINT
+### 7.1. Memory Management — cấp phát và vòng đời buffer
+
+Thiết kế ưu tiên bộ nhớ tĩnh hoặc buffer có kích thước cố định; không dùng cấp phát động trong đường xử lý request/hiển thị. Nhờ vậy không có đường `malloc()` thất bại bất ngờ giữa lúc gateway đang hoạt động và không phát sinh memory leak do quên `free()`.
+
+| Buffer / dữ liệu | Kích thước tối đa | Nơi lưu và owner | Vòng đời |
+|---|---:|---|---|
+| `system_state_t` | Cố định theo struct; khoảng 300 byte tùy padding | Biến static/global do main sở hữu | Tồn tại từ trước khi tạo thread đến sau khi join tất cả worker |
+| `request_wifi.ssid` | 33 byte | Trong `SystemState`; bảo vệ bằng `state_mutex` | Dùng đến khi wifi manager copy sang local request; sau xử lý xóa bản copy password |
+| `request_wifi.password` | 65 byte | Trong `SystemState`; bảo vệ bằng `state_mutex` | Không log; xóa ngay sau khi xử lý hoặc khi hủy request |
+| HTTP request header | 2048 byte | Buffer cố định thuộc `webserver_thread` | Tái sử dụng cho từng client; không chia sẻ thread khác |
+| HTTP request body | 4097 byte (4096 byte payload + 1 byte NUL) | Buffer cố định thuộc `webserver_thread` | Tái sử dụng; reject nếu `Content-Length > 4096` |
+| HTTP response | 8192 byte | Buffer cố định thuộc `webserver_thread` | Tạo response theo snapshot; gửi xong thì tái sử dụng |
+| HTML page | Hằng chuỗi `const char[]` | Read-only trong vùng dữ liệu chương trình | Tồn tại suốt tiến trình; không `malloc()`/`free()` |
+| LCD RGB565 frame | 153,600 byte (`240 × 320 × 2`) | Buffer static/global chỉ `display_thread` sở hữu | Cấp phát cùng tiến trình; tái sử dụng mỗi frame; không đặt trên stack thread |
+| Relay state | 4 phần tử `int` | `SystemState.relay_state[4]` | Tồn tại cùng `SystemState`, truy cập dưới `state_mutex` |
+
+Các buffer lớn (đặc biệt frame LCD 153,600 byte) không được đặt trên stack. `webserver_thread` dùng buffer fixed-size có giới hạn; khi parser phát hiện dữ liệu vượt giới hạn phải trả `413`/`400`, không ghi vượt mảng. Nếu triển khai sau này bắt buộc dùng `malloc()`, phải kiểm tra NULL, ghi rõ owner, điểm giải phóng trên mọi nhánh lỗi và chỉ free sau khi worker cuối cùng không còn tham chiếu; tuy nhiên phiên bản thiết kế hiện tại không cần `malloc()`.
+
+**Bảng kích thước các trường dữ liệu Wi-Fi và trạng thái:**
+
+| Trường | Kích thước | Giới hạn/ý nghĩa |
+|---|---:|---|
+| SSID Station / AP | 33 byte mỗi trường | Tối đa 32 byte + NUL |
+| Password | 65 byte | Tối đa 64 byte + NUL |
+| IPv4 string | 16 byte | Tối đa 15 ký tự + NUL |
+| `relay_state[4]` | 4 × `sizeof(int)` | Bốn trạng thái ON/OFF |
+| `wifi_state_t` | `sizeof(wifi_state_t)` | Enum trạng thái Wi-Fi |
+| Request flags | 2 × `sizeof(int)` | `wifi_config_pending`, `softap_requested` |
+
+### 7.2. Shutdown sequence khi nhận SIGTERM/SIGINT
 
 Khuyến nghị block SIGTERM/SIGINT trước khi tạo worker và để main thread chờ bằng `sigwait()`. Như vậy worker không nhận signal bất ngờ và main thực hiện shutdown trong ngữ cảnh thread bình thường. Nếu dùng signal handler thay `sigwait()`, handler chỉ đặt `volatile sig_atomic_t stop_requested = 1`; không gọi mutex, `printf()`, `close()` hoặc hàm không async-signal-safe trong handler. Main thread nhận yêu cầu dừng và thực hiện:
 
@@ -457,7 +531,7 @@ close(led_fd);
 close(relay_fd);
 close(spi_fd);
 close(listen_fd);
-free(dynamic_buffers); /* nếu có; chỉ free buffer không còn được worker sử dụng */
+/* Không có dynamic buffer trong thiết kế hiện tại; buffer tĩnh được thu hồi khi process kết thúc. */
 pthread_mutex_destroy(&relay_fd_mutex);
 pthread_cond_destroy(&state_cond);
 pthread_mutex_destroy(&state_mutex);
@@ -475,9 +549,9 @@ Không đóng FD trước `join` nếu worker vẫn có thể sử dụng nó. N
 | `hostapd`/`dnsmasq` startup bị treo | Timeout 10 giây; cleanup service dở, retry giới hạn và cập nhật trạng thái lỗi |
 | Station/DHCP bị treo | Deadline 20 giây theo `CLOCK_MONOTONIC`; hết hạn cleanup và quay về Soft AP |
 | `ioctl()` relay lỗi hoặc request đồng thời | Tuần tự hóa bằng `relay_fd_mutex`; không cập nhật `relay_state[]` khi ioctl lỗi; trả HTTP 500 |
-| Relay module active-low/active-high khác dự kiến | Polarity khai báo trong Device Tree/driver config theo datasheet và đo kiểm module; driver nhận logical ON/OFF rồi đảo mức điện nếu active-low |
+| Relay module active-low/active-high khác dự kiến hoặc relay sai kênh | Đối chiếu datasheet/sơ đồ module, đo mức IN khi ON/OFF, kiểm tra mapping GPIO5/6/13/16 với relay 1–4 và cấu hình `active_low` tương ứng trong Device Tree/driver. Nếu bật relay 1 nhưng relay khác tác động, kiểm tra lại mapping trước; nếu đúng kênh nhưng logic đảo, sửa polarity. Chỉ dùng `libgpiod`/công cụ GPIO để kiểm tra phần cứng trong giai đoạn bring-up, không thay driver char device trong sản phẩm cuối |
 | `/dev/spidev0.0` không tồn tại lúc boot | Main retry 5 lần, mỗi lần 1 giây; sau đó disable display, log lỗi và tiếp tục bằng LED + UART |
-| ST7789 không phản hồi hoặc SPI write timeout | Mỗi chunk SPI có deadline tối đa 5 giây; log lỗi, disable display thread output và không block các worker khác |
+| ST7789 không phản hồi hoặc SPI write lỗi | Nếu một giao dịch/chunk SPI trả lỗi, tăng `spi_consecutive_errors`; reset bộ đếm khi truyền thành công. Khi lỗi liên tiếp đạt 3 lần, đặt `display_available=false`, ngừng gửi SPI và disable display output vĩnh viễn đến lần khởi động service tiếp theo; ghi syslog một lần. Các worker khác tiếp tục hoạt động. Deadline 5 giây chỉ là giám sát userspace, không cưỡng bức ngắt syscall kernel đang treo; systemd/watchdog là lớp phục hồi cuối cùng |
 | HTTP body vượt giới hạn hoặc client gửi chậm | Body tối đa 4096 bytes; 413 nếu quá lớn; timeout đọc 2 giây/lần, tổng request 5 giây |
 | SIGTERM khi webserver đang chờ | `poll()` listen socket tối đa 500ms; client recv/send có timeout; thread thoát có kiểm soát |
 | Webserver nhận request không hợp lệ | Trả `400 Bad Request` hoặc `404 Not Found`; kiểm tra Content-Length, giới hạn kích thước body, kiểm tra ID relay và state |
@@ -550,7 +624,7 @@ Rủi ro lớn nhất là chuyển đổi ổn định giữa Soft AP và Statio
 
 ### 10.1. Watchdog và systemd
 
-Mỗi worker cập nhật `last_alive[i]` (CLOCK_MONOTONIC) khi hoàn thành một vòng xử lý hoặc một bước có tiến triển. Main kiểm tra mỗi 5 giây; nếu bất kỳ worker nào không cập nhật trong 30 giây ngoài khoảng thao tác có deadline đã biết, main ghi `LOG_ERR` qua syslog và đặt `fatal_worker_stall=true`. Main không tự hủy/restart thread vì có thể thread đang giữ mutex hoặc FD. Thay vào đó, main thực hiện shutdown có kiểm soát rồi thoát với mã lỗi khác 0 để systemd restart service.
+Mỗi worker cập nhật `last_alive[i]` bằng timestamp `CLOCK_MONOTONIC` tại các điểm tiến triển xác định; biến timestamp được bảo vệ bằng mutex riêng hoặc atomic phù hợp. Main kiểm tra mỗi 5 giây. Các điểm cập nhật cụ thể: (1) `btn_thread`: sau mỗi lần `poll()` trả về, kể cả timeout không có event; (2) `led_thread`: sau mỗi chu kỳ đọc state/ghi mode LED 100ms; (3) `display_thread`: sau mỗi chunk SPI truyền thành công hoặc sau khi ghi nhận lỗi SPI; (4) `webserver_thread`: sau mỗi lần `poll()` listen socket trả về hoặc sau khi xử lý xong client; (5) `wifi_manager_thread`: sau mỗi bước dừng/khởi động service, kiểm tra `wpa_state`, DHCP hoặc hoàn tất một thao tác có deadline. Main không coi worker là treo trong thời gian chờ thuộc deadline đã khai báo (ví dụ Station tối đa 20 giây). Nếu một worker không cập nhật trong 30 giây ngoài khoảng chờ hợp lệ, main ghi `LOG_ERR`, đặt `fatal_worker_stall=true`, yêu cầu shutdown hợp tác, join worker và thoát mã lỗi khác 0 để systemd restart. Main không tự hủy thread vì có thể thread đang giữ mutex/FD.
 
 File unit: `/etc/systemd/system/devlinux-gateway.service`
 ```ini
@@ -574,3 +648,27 @@ User=root
 WantedBy=multi-user.target
 ```
 `Type=simple` phù hợp vì main chạy foreground. `Restart=on-failure` khởi động lại khi app thoát lỗi; systemd giới hạn vòng restart bằng `StartLimitIntervalSec=60` và `StartLimitBurst=3` trong phần `[Unit]` (nếu vượt ngưỡng thì service chuyển failed, không restart vô hạn). SIGTERM là tín hiệu dừng bình thường; app phải hoàn tất shutdown trong `TimeoutStopSec=15`.
+
+
+## 11. Checklist xác nhận trước khi mở PR code
+
+Các test dưới đây cần thực hiện trên Raspberry Pi 3B thật, ghi kết quả PASS/FAIL và log liên quan vào `docs/test_report.md`.
+
+| STT | Test | Thao tác | Kết quả mong đợi |
+|---:|---|---|---|
+| 1 | Boot khi chưa có Wi-Fi config | Xóa/đổi tên file config thử nghiệm rồi reboot | Gateway vào Soft AP; LED tắt theo quy ước; LCD hiển thị SSID Soft AP nếu SPI/LCD sẵn sàng |
+| 2 | Boot với Wi-Fi config hợp lệ | Lưu config hợp lệ rồi reboot | wifi manager bootstrap Station; LED nháy khi connecting và sáng liên tục khi đã có `COMPLETED` + IPv4; LCD hiện SSID/IP |
+| 3 | Nhấn giữ nút | Nhấn dưới 5 giây rồi nhấn giữ trên 5 giây | Dưới ngưỡng không chuyển mode; giữ ≥5 giây tạo đúng một yêu cầu Soft AP; không dùng polling/sleep để đo thời gian giữ |
+| 4 | Smart Config thành công | Kết nối điện thoại vào Soft AP, nhập SSID/password đúng | Gateway dừng AP service, kết nối Station, nhận IPv4, commit config; LED sáng liên tục và LCD hiện SSID/IP |
+| 5 | Smart Config sai password | Nhập password sai | Hết deadline thì quay lại Soft AP; config persistent cũ không bị ghi đè; password không xuất hiện trong log/HTTP response |
+| 6 | Reboot persistence | Sau khi cấu hình Wi-Fi thành công, reboot | Tự kết nối lại bằng config đã lưu, không cần nhập lại |
+| 7 | Relay độc lập | Bật/tắt lần lượt relay 1–4 từ web | Chỉ relay được chọn thay đổi; `relay_state[]` chỉ cập nhật sau ioctl thành công; xác nhận đúng mapping và polarity |
+| 8 | LCD Station/Soft AP | Kiểm tra hai trạng thái mạng | Station hiển thị SSID + IPv4; Soft AP hiển thị SSID AP + địa chỉ truy cập |
+| 9 | LCD lỗi SPI | Rút/cố tình làm lỗi kết nối LCD trong thử nghiệm có kiểm soát | Sau 3 lỗi SPI liên tiếp display bị disable; LED, Wi-Fi, webserver và relay vẫn hoạt động |
+| 10 | HTTP input validation | Gửi body thiếu field, sai relay ID, body >4096 byte và client gửi chậm | Trả 400/404/413 phù hợp; không buffer overflow; client timeout không làm treo webserver |
+| 11 | Resource open failure | Thử chạy khi thiếu từng device node bắt buộc; sau đó thử thiếu `/dev/spidev0.0` | Thiếu btn/LED/relay/listen socket: cleanup và thoát lỗi; thiếu SPI: fallback không LCD nhưng gateway tiếp tục |
+| 12 | Shutdown | Chạy gateway rồi `systemctl stop devlinux-gateway` | SIGTERM được xử lý qua `sigwait`; worker thoát, child process được reap, join xong mới close FD; không có use-after-close/deadlock |
+| 13 | File config corruption | Tạo file config sai magic/version/length/CRC | Không dùng credential lỗi; backup file hỏng có kiểm soát và vào Soft AP |
+| 14 | Bộ nhớ | Chạy lặp request Wi-Fi/HTTP/relay và quan sát log | Không tăng cấp phát động theo số request; buffer fixed-size luôn kiểm tra giới hạn; không có memory leak |
+
+**Điều kiện hoàn tất trước PR:** tất cả Must-have P1-M1 đến P1-M9 phải PASS; các test phần cứng cần ghi rõ module LCD ST7789 SPI và polarity relay thực tế. Nếu test nào chưa thực hiện được, ghi BLOCKED cùng nguyên nhân, không đánh dấu PASS chỉ dựa trên mô tả thiết kế.
