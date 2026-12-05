@@ -1,32 +1,7 @@
 # DESIGN.md — Project 1: IoT Gateway SmartHome
 
 **Học viên:** Đỗ Trọng Phụng | **Ngày nộp:** 03/12/2026
-
-> Thiết kế sử dụng màn hình **TFT LCD 2.8 inch ST7789, độ phân giải 240×320, giao tiếp SPI**; dựa trên `P1_PROBLEM_STATEMENT.md`, `P1_DESIGN_TEMPLATE.md` và sơ đồ chân Raspberry Pi 3B `RP2_Pinout.webp`.
-> Các chân GPIO trong tài liệu sử dụng cách đánh số **BCM GPIO**, đồng thời ghi kèm số chân vật lý 40-pin.
-
 ---
-
-## 0. Assumptions / Hardware Prerequisites
-
-Thiết kế này được chốt theo phần cứng thực tế của project. Trước khi triển khai driver và mở PR, cần xác nhận các điều kiện sau:
-
-| Hạng mục | Giả định phần cứng / cấu hình | Điều kiện cần xác nhận |
-|---|---|---|
-| Board | Raspberry Pi 3 Model B | Đúng phiên bản board và sơ đồ chân 40-pin |
-| Wi-Fi | Interface `wlan0` | Chip/driver hỗ trợ AP mode (`nl80211`); kiểm tra bằng `iw list` trước khi triển khai Soft AP |
-| LCD | TFT LCD 2.8 inch, 240×320, controller ST7789, SPI 4-wire | Đây là phần cứng thực tế đang sử dụng; không phải OLED SSD1306/I2C. Xác nhận pinout module, mức logic 3.3V, thứ tự màu RGB/BGR và hướng quét |
-| LCD SPI | SPI0: SCLK GPIO11, MOSI GPIO10, CS GPIO8; DC GPIO25; RESET GPIO24 | Module phải có các chân tương ứng. ST7789 không cần MISO trong luồng ghi pixel thông thường |
-| LCD Backlight | BL/BLK có thể luôn nối nguồn hoặc đưa ra chân điều khiển | Chỉ dùng GPIO12 nếu module thực sự có chân BLK điều khiển được và dòng/mức logic phù hợp |
-| Button | GPIO17, active-low | Nhấn nối GPIO xuống GND; xác nhận pull-up và debounce |
-| LED | GPIO27 | Xác nhận LED rời/module và điện trở hạn dòng, polarity |
-| Relay | GPIO5, GPIO6, GPIO13, GPIO16 | Xác nhận từng kênh active-high hay active-low theo datasheet và đo thực tế; GPIO chỉ điều khiển input module, không cấp tải relay trực tiếp |
-| Logic level | GPIO Raspberry Pi là 3.3V | Không đưa tín hiệu 5V vào GPIO; relay module phải nhận được mức điều khiển 3.3V hoặc cần mạch đệm |
-
-**Design gate phần LCD:** Problem statement có dòng mô tả LCD TFT 240×320 (I2C), trong khi controller ST7789 trên module thực tế giao tiếp SPI. Thiết kế này chọn SPI theo đúng phần cứng đang có. Cần thông báo mentor xác nhận thay đổi giao tiếp/phần cứng trước khi mở PR code; không mô tả ST7789 là thiết bị I2C.
-
----
-
 ## 1. Kiến trúc tổng thể
 
 ### 1.1. Sơ đồ khối
@@ -648,27 +623,3 @@ User=root
 WantedBy=multi-user.target
 ```
 `Type=simple` phù hợp vì main chạy foreground. `Restart=on-failure` khởi động lại khi app thoát lỗi; systemd giới hạn vòng restart bằng `StartLimitIntervalSec=60` và `StartLimitBurst=3` trong phần `[Unit]` (nếu vượt ngưỡng thì service chuyển failed, không restart vô hạn). SIGTERM là tín hiệu dừng bình thường; app phải hoàn tất shutdown trong `TimeoutStopSec=15`.
-
-
-## 11. Checklist xác nhận trước khi mở PR code
-
-Các test dưới đây cần thực hiện trên Raspberry Pi 3B thật, ghi kết quả PASS/FAIL và log liên quan vào `docs/test_report.md`.
-
-| STT | Test | Thao tác | Kết quả mong đợi |
-|---:|---|---|---|
-| 1 | Boot khi chưa có Wi-Fi config | Xóa/đổi tên file config thử nghiệm rồi reboot | Gateway vào Soft AP; LED tắt theo quy ước; LCD hiển thị SSID Soft AP nếu SPI/LCD sẵn sàng |
-| 2 | Boot với Wi-Fi config hợp lệ | Lưu config hợp lệ rồi reboot | wifi manager bootstrap Station; LED nháy khi connecting và sáng liên tục khi đã có `COMPLETED` + IPv4; LCD hiện SSID/IP |
-| 3 | Nhấn giữ nút | Nhấn dưới 5 giây rồi nhấn giữ trên 5 giây | Dưới ngưỡng không chuyển mode; giữ ≥5 giây tạo đúng một yêu cầu Soft AP; không dùng polling/sleep để đo thời gian giữ |
-| 4 | Smart Config thành công | Kết nối điện thoại vào Soft AP, nhập SSID/password đúng | Gateway dừng AP service, kết nối Station, nhận IPv4, commit config; LED sáng liên tục và LCD hiện SSID/IP |
-| 5 | Smart Config sai password | Nhập password sai | Hết deadline thì quay lại Soft AP; config persistent cũ không bị ghi đè; password không xuất hiện trong log/HTTP response |
-| 6 | Reboot persistence | Sau khi cấu hình Wi-Fi thành công, reboot | Tự kết nối lại bằng config đã lưu, không cần nhập lại |
-| 7 | Relay độc lập | Bật/tắt lần lượt relay 1–4 từ web | Chỉ relay được chọn thay đổi; `relay_state[]` chỉ cập nhật sau ioctl thành công; xác nhận đúng mapping và polarity |
-| 8 | LCD Station/Soft AP | Kiểm tra hai trạng thái mạng | Station hiển thị SSID + IPv4; Soft AP hiển thị SSID AP + địa chỉ truy cập |
-| 9 | LCD lỗi SPI | Rút/cố tình làm lỗi kết nối LCD trong thử nghiệm có kiểm soát | Sau 3 lỗi SPI liên tiếp display bị disable; LED, Wi-Fi, webserver và relay vẫn hoạt động |
-| 10 | HTTP input validation | Gửi body thiếu field, sai relay ID, body >4096 byte và client gửi chậm | Trả 400/404/413 phù hợp; không buffer overflow; client timeout không làm treo webserver |
-| 11 | Resource open failure | Thử chạy khi thiếu từng device node bắt buộc; sau đó thử thiếu `/dev/spidev0.0` | Thiếu btn/LED/relay/listen socket: cleanup và thoát lỗi; thiếu SPI: fallback không LCD nhưng gateway tiếp tục |
-| 12 | Shutdown | Chạy gateway rồi `systemctl stop devlinux-gateway` | SIGTERM được xử lý qua `sigwait`; worker thoát, child process được reap, join xong mới close FD; không có use-after-close/deadlock |
-| 13 | File config corruption | Tạo file config sai magic/version/length/CRC | Không dùng credential lỗi; backup file hỏng có kiểm soát và vào Soft AP |
-| 14 | Bộ nhớ | Chạy lặp request Wi-Fi/HTTP/relay và quan sát log | Không tăng cấp phát động theo số request; buffer fixed-size luôn kiểm tra giới hạn; không có memory leak |
-
-**Điều kiện hoàn tất trước PR:** tất cả Must-have P1-M1 đến P1-M9 phải PASS; các test phần cứng cần ghi rõ module LCD ST7789 SPI và polarity relay thực tế. Nếu test nào chưa thực hiện được, ghi BLOCKED cùng nguyên nhân, không đánh dấu PASS chỉ dựa trên mô tả thiết kế.
