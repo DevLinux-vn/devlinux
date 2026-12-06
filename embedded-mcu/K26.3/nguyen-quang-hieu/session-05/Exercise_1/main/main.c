@@ -15,6 +15,7 @@
 #include "esp_log.h"
 #include "led_strip.h"
 
+#define TEST
 #define UART_PORT        UART_NUM_0
 #define UART_TX_PIN      43
 #define UART_RX_PIN      44
