@@ -10,7 +10,6 @@ Hệ thống được thiết kế theo mô hình **single-process multi-thread*
 
 ### 1.1. Sơ đồ khối
 
-```text
                          Raspberry Pi 3B
                                 |
                          systemd service
