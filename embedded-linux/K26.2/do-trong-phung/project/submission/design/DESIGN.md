@@ -1,8 +1,8 @@
-DESIGN.md — Project 1: IoT Gateway SmartHome
+# DESIGN.md — Project 1: IoT Gateway SmartHome
 
 **Học viên:** Đỗ Trọng Phụng | **Ngày nộp:** 06/12/2026
 
-> Bản tối ưu theo Design Gate Review (82/100 → PASS). Giữ nguyên toàn bộ nội dung đã được đánh giá tốt, bổ sung: state machine Wi-Fi, chính sách last-request-wins có kiểm soát, retry có backoff, hàm snapshot dùng chung, debounce dùng ktime, HTTP recv buffer, heartbeat display khi fault, shutdown join có timeout, pseudocode webserver relay, giải trình chọn TFT thay OLED.
+> Bản tối ưu theo Design Gate Review (82/100 → PASS) và các vòng review tiếp theo. Giữ nguyên toàn bộ nội dung đã được đánh giá tốt; bổ sung: parent-child relationship, lý do chọn shared memory, deadlock analysis, TOCTOU scenario, pseudocode chi tiết cho `switch_to_softap_with_deadline()` / `switch_to_station_with_deadline()`, CRC32 boot check, signal handling response time, poll array, display_fault → LED SOS, join shutdown chi tiết, GPIO 40-pin mapping, HTTP recv buffer hội tụ, heartbeat examples, Testing Strategy.
 
 ---
 
@@ -122,6 +122,8 @@ gateway_app là một tiến trình C duy nhất, được systemd khởi chạy
 
 Chương trình gồm 1 main thread và tối đa 5 worker thread.
 
+Parent-child relationship: Main thread tạo tất cả worker qua pthread_create(). Worker không spawn thêm thread con; mọi thao tác nặng đều làm trong thread hiện có. Các tiến trình hệ thống (hostapd, dnsmasq, wpa_supplicant, dhclient) được wifi_manager_thread spawn qua fork() + execvp() và reap bằng waitpid(); đây là các process con của gateway_app, không phải thread.
+
 Main thread đóng vai trò supervisor: khởi tạo tài nguyên, tạo worker, giám sát hoạt động, tiếp nhận yêu cầu shutdown, join worker và giải phóng tài nguyên.
 
 Các worker chia sẻ dữ liệu thông qua cấu trúc SystemState.
@@ -166,6 +168,32 @@ Main thread chịu trách nhiệm quản lý vòng đời worker và tài nguyê
 
 Khi shutdown, các worker phải kết thúc trước khi main giải phóng tài nguyên.
 
+Lý do chọn shared memory + mutex thay vì IPC (pipe/socket/message queue):
+
+Single process: Toàn bộ thread sống trong cùng address space; SystemState là shared memory tự nhiên, không cần shm_open()/mmap().
+
+Không marshalling: Nếu dùng pipe/queue, mỗi lần gửi phải encode toàn bộ SystemState (hoặc diff) rồi decode bên nhận → overhead CPU + copy không cần thiết. Shared memory cho phép đọc trực tiếp trường cần dùng.
+
+Nhất quán dữ liệu: state_mutex bảo vệ toàn bộ struct, nên nhiều trường liên quan (wifi_state, ssid, ip) luôn được đọc/ghi cùng một critical section → snapshot nhất quán. Với pipe, mỗi message là một phần của state → dễ lệch giữa các phần.
+
+Đơn giản hoá vòng đời: Không cần quản lý message queue FD, không cần đóng/mở queue khi shutdown. Worker chỉ cần đọc/ghi struct dưới mutex.
+
+Broadcast dễ dàng: state_cond + pthread_cond_broadcast() đánh thức tất cả worker đang chờ (LED, display, webserver cùng chờ wifi_state thay đổi) chỉ với một lời gọi.
+
+Đánh đổi: Phải tự quản lý mutex/cond, dễ race nếu không kỷ luật → đã có quy tắc đồng bộ mục 7.2 và watchdog mục 7.5 giám sát.
+
+Deadlock analysis:
+
+Hai mutex trong hệ thống: state_mutex và relay_fd_mutex.
+
+Quy tắc bất biến: không giữ đồng thời cả hai. Webserver thực hiện ioctl relay trong critical section của relay_fd_mutex, unlock, rồi mới khóa state_mutex để update state (mục 6.5). Không có thread nào giữ state_mutex rồi xin relay_fd_mutex.
+
+Không có circular wait → không deadlock.
+
+pthread_cond_wait() tự nhả state_mutex khi chờ → không giữ mutex xuyên suốt I/O.
+
+Watchdog (mục 7.5) phát hiện worker stale và shutdown có kiểm soát; nếu worker kẹt trong syscall, TimeoutStopSec=15 của systemd là backstop cuối cùng.
+
 1.3. Cấu trúc dữ liệu dùng chung
 c
 #include <stdbool.h>
@@ -179,19 +207,14 @@ typedef enum {
     WIFI_SOFT_AP
 } wifi_state_t;
 
-/*
- * State machine mức cao của Wi-Fi manager.
- * Kiểm soát thứ tự chuyển đổi và tránh xử lý chồng chéo
- * khi có nhiều request đến gần nhau.
- */
 typedef enum {
-    WIFI_FSM_BOOT,               /* đang bootstrap: đọc config, connect lần đầu */
-    WIFI_FSM_IDLE,               /* ổn định, không có request đang xử lý */
-    WIFI_FSM_SOFTAP_PENDING,     /* đã nhận yêu cầu, chưa vào Soft AP */
-    WIFI_FSM_SOFTAP_ACTIVE,      /* hostapd + dnsmasq đã active */
-    WIFI_FSM_STATION_PENDING,    /* đã nhận wifi-config, chuẩn bị chuyển */
-    WIFI_FSM_STATION_CONNECTING, /* đang chạy wpa_supplicant + DHCP */
-    WIFI_FSM_STATION_ACTIVE      /* Station đã có IP hợp lệ */
+    WIFI_FSM_BOOT,
+    WIFI_FSM_IDLE,
+    WIFI_FSM_SOFTAP_PENDING,
+    WIFI_FSM_SOFTAP_ACTIVE,
+    WIFI_FSM_STATION_PENDING,
+    WIFI_FSM_STATION_CONNECTING,
+    WIFI_FSM_STATION_ACTIVE
 } wifi_fsm_state_t;
 
 typedef struct {
@@ -255,7 +278,7 @@ Các buffer chứa password phải được xóa sau khi xử lý xong. Không g
 Tên	Loại	Vai trò	Tạo lúc nào	Kết thúc lúc nào	Giao tiếp với ai — qua kênh gì
 gateway_app	Process	Khởi tạo tài nguyên, tạo và quản lý worker	systemd start	Sau khi toàn bộ worker join và cleanup	Các worker qua SystemState, mutex và condition variable
 btn_thread	Thread	Đọc event GPIO, xác định nhấn giữ ≥5 giây	Sau khi mở btn_fd	Khi running=false	wifi_manager_thread qua softap_requested và state_cond
-wifi_manager_thread	Thread	Quản lý Station/Soft AP, lưu cấu hình Wi-Fi	Sau khi khởi tạo tài nguyên	Sau khi dừng các tiến trình Wi-Fi con	Các thread qua SystemState, state_mutex, state_cond
+wifi_manager_thread	Thread	Quản lý Station/Soft AP, lưu cấu hình Wi-Fi	Sau khi khởi tạo tài nguyên	Sau khi dừng các tiến trình Wi-Fi con	Các thread qua SystemState, state_mutex, state_cond; fork+execvp các tiến trình Wi-Fi con
 led_thread	Thread	Điều khiển LED theo trạng thái Wi-Fi	Sau khi mở led_fd	Khi running=false	Đọc wifi_state qua state_mutex, điều khiển /dev/gw_led
 display_thread	Thread	Hiển thị SSID/IP trên TFT	Sau khi SPI và GPIO sẵn sàng	Khi running=false	Đọc snapshot SystemState, ghi dữ liệu qua SPI0
 webserver_thread	Thread	Nhận HTTP request, cấu hình Wi-Fi và điều khiển relay	Sau khi socket listen thành công	Khi running=false	Wi-Fi manager qua state_cond; relay driver qua ioctl
@@ -263,7 +286,7 @@ webserver_thread	Thread	Nhận HTTP request, cấu hình Wi-Fi và điều khi�
 Thread	Dữ liệu đọc	Dữ liệu ghi
 btn_thread	running	softap_requested
 wifi_manager_thread	softap_requested, wifi_config_pending, request_wifi, running, wifi_fsm	wifi_state, wifi_fsm, ssid, ip, ap_ssid
-led_thread	wifi_state, running	last_progress
+led_thread	wifi_state, display_fault, running	last_progress
 display_thread	wifi_state, ssid, ip, ap_ssid, relay_state, running	last_progress, display_fault
 webserver_thread	wifi_state, wifi_fsm, relay_state, running	request_wifi, wifi_config_pending, relay_state sau ioctl thành công
 2.2. Khởi tạo tài nguyên
@@ -321,6 +344,39 @@ Allocate display_buffer
 display_enabled = true
     |
 Create display_thread
+Timeline Soft AP → Station (nối tiếp các bước):
+
+text
+wifi_manager_thread (sau khi nhận POST /wifi-config)
+    |
+[1] set_wifi_state(WIFI_CONNECTING, WIFI_FSM_STATION_PENDING)
+    |       (heartbeat)
+    |
+[2] fork+execvp(systemctl stop hostapd); waitpid(timeout 2s)
+    |
+[3] fork+execvp(systemctl stop dnsmasq); waitpid(timeout 2s)
+    |
+[4] save_wifi_config(&req)  (atomic rename, fsync)
+    |
+[5] set_wifi_state(WIFI_CONNECTING, WIFI_FSM_STATION_CONNECTING)
+    |       (heartbeat)
+    |
+[6] fork+execvp(systemctl start wpa_supplicant@wlan0)
+    |
+[7] fork+execvp(dhclient -1 wlan0) hoặc tương đương
+    |
+[8] poll loop (mỗi 1s) đến deadline 20s:
+    |       wpa_cli status | grep wpa_state=COMPLETED
+    |       ip -4 addr show wlan0 | grep inet
+    |       (heartbeat sau mỗi vòng)
+    |
+[9] Nếu OK: set WIFI_CONNECTED + WIFI_FSM_STATION_ACTIVE
+    |       update ssid/ip thực tế dưới mutex
+    |
+[10] Nếu timeout/lỗi:
+        set WIFI_DISCONNECTED + WIFI_FSM_SOFTAP_PENDING
+        cleanup station services
+        switch_to_softap_with_deadline()
 2.3. Quản lý file descriptor
 File descriptor	Người mở	Thread sử dụng	Thời điểm đóng
 btn_fd	Main	btn_thread	Sau khi join
@@ -352,6 +408,16 @@ Nếu TFT không khởi tạo được, main tự giải phóng các tài nguyê
 
 Không worker nào được tự ý đóng FD, release GPIO line handle hoặc giải phóng buffer do main sở hữu.
 
+Cleanup khi worker crash / watchdog:
+
+Nếu một worker bị crash (ví dụ segfault do lỗi driver) hoặc bị watchdog đánh dấu stale, main vẫn thực hiện shutdown có kiểm soát: đặt running = false, broadcast state_cond, join các worker còn lại, sau đó đóng FD và release GPIO handle.
+
+Mục đích: tránh file descriptor leak và GPIO line handle leak — nếu không đóng, kernel giữ FD/handle đến khi process exit, và lần restart kế tiếp có thể không mở lại được (đặc biệt GPIO character device yêu cầu line không bị giữ bởi process khác).
+
+Với các tiến trình Wi-Fi con (hostapd, dnsmasq, wpa_supplicant, dhclient), nếu wifi_manager_thread chết trước khi reap, main (sau khi join) thực hiện kill(SIGTERM) + waitpid() cưỡng bức để tránh zombie.
+
+TimeoutStopSec=15 của systemd là backstop cuối cùng nếu main không thể thoát.
+
 3. Resource Mapping — GPIO / I2C
 Thiết kế sử dụng Raspberry Pi 3B, đánh số GPIO theo BCM và ghi kèm số chân vật lý trên đầu nối 40-pin.
 
@@ -366,6 +432,41 @@ Hiển thị đồng thời nhiều trường: TFT 240×320 đủ chỗ cho tiê
 Tận dụng SPI0 sẵn có: Raspberry Pi 3B có SPI0 ổn định, tốc độ đủ nhanh (8MHz khởi đầu) cho RGB565; tránh phụ thuộc bus I2C dùng chung.
 
 Không mất tính năng relay/button: Các GPIO còn lại vẫn dư cho 4 relay, button và LED.
+
+Sơ đồ chân vật lý 40-pin (các chân được dùng):
+
+text
+Physical pin layout (Raspberry Pi 3B, 40-pin header)
+
+      3V3  (1) (2)  5V
+    GPIO2  (3) (4)  5V
+    GPIO3  (5) (6)  GND
+    GPIO4  (7) (8)  GPIO14
+      GND  (9) (10) GPIO15
+   GPIO17 (11) (12) GPIO18      <-- Button (GPIO17, pin 11)
+   GPIO27 (13) (14) GND         <-- LED    (GPIO27, pin 13)
+   GPIO22 (15) (16) GPIO23
+      3V3 (17) (18) GPIO24      <-- TFT RESET (GPIO24, pin 18)
+   GPIO10 (19) (20) GND         <-- TFT MOSI  (GPIO10, pin 19)
+   GPIO9  (21) (22) GPIO25      <-- TFT DC    (GPIO25, pin 22)
+   GPIO11 (23) (24) GPIO8       <-- TFT SCLK  (GPIO11, pin 23)
+      GND (25) (26) GPIO7       <-- TFT CS    (GPIO8,  pin 24)
+    GPIO0 (27) (28) GPIO1
+    GPIO5 (29) (30) GND         <-- Relay 1   (GPIO5,  pin 29)
+    GPIO6 (31) (32) GPIO12      <-- Relay 2 (31), BLK optional (GPIO12, pin 32)
+   GPIO13 (33) (34) GND         <-- Relay 3   (GPIO13, pin 33)
+   GPIO19 (35) (36) GPIO16      <-- Relay 4   (GPIO16, pin 36)
+   GPIO26 (37) (38) GPIO20
+      GND (39) (40) GPIO21
+Kiểm tra phần cứng trước khi chạy:
+
+dmesg | grep -i bcm2835 để xác nhận GPIO/pinctrl controller được kernel nhận diện.
+
+ls /dev/spidev0.0 xác nhận SPI0 đã bật (qua raspi-config hoặc dtparam=spi=on trong /boot/config.txt).
+
+gpiodetect / gpioinfo xác nhận GPIO character device và line đã được request đúng.
+
+cat /proc/device-tree/soc/gpio@7e200000/... hoặc dtc -I fs /proc/device-tree để kiểm tra overlay đã áp dụng.
 
 Thiết bị	GPIO pin (dự kiến)	Cách khai báo	Ghi chú
 Nút nhấn Smart Config	GPIO17, physical pin 11	Device Tree overlay	Input, active-low, GPIO IRQ hai cạnh
@@ -512,14 +613,19 @@ if (event.type == GPIO_RISING_EDGE) {
 
     if (release_time - press_time >= 5 seconds) {
         pthread_mutex_lock(&state_mutex);
-
         state.softap_requested = true;
-
+        clock_gettime(CLOCK_MONOTONIC,
+                      &state.last_progress[BTN_THREAD_INDEX]);
         pthread_cond_signal(&state_cond);
-
         pthread_mutex_unlock(&state_mutex);
     }
 }
+
+/* Heartbeat sau mỗi lần xử lý event hợp lệ */
+pthread_mutex_lock(&state_mutex);
+clock_gettime(CLOCK_MONOTONIC,
+              &state.last_progress[BTN_THREAD_INDEX]);
+pthread_mutex_unlock(&state_mutex);
 Debounce (dùng ktime trong kernel):
 
 Driver lưu ktime_t last_accepted_ts và cờ have_last_event; event đầu tiên luôn được chấp nhận để khởi tạo mốc.
@@ -572,6 +678,17 @@ WIFI_DISCONNECTED	LED_OFF
 WIFI_SOFT_AP	LED_OFF
 led_thread kiểm tra trạng thái mỗi 100ms và chỉ gửi lệnh xuống driver khi mode thay đổi.
 
+LED SOS khi display_fault:
+
+Khi display_fault == true (TFT lỗi runtime), led_thread chuyển LED sang chế độ SOS (nháy nhanh 100ms ON / 100ms OFF, dễ nhận biết) bất kể wifi_state. Người dùng có cảnh báo trực quan ngoài syslog. Khi display phục hồi (không hỗ trợ trong phiên bản này) hoặc sau khi systemd restart, LED trở về ánh xạ Wi-Fi.
+
+Ánh xạ ưu tiên:
+
+text
+if (display_fault)        -> LED_SOS (nháy nhanh 100ms)
+else if (wifi_state == CONNECTING) -> LED_BLINK
+else if (wifi_state == CONNECTED)  -> LED_ON
+else                                -> LED_OFF
 4.3. Relay Driver — /dev/gw_relay (P1-M3)
 Driver quản lý độc lập 4 GPIO:
 
@@ -712,6 +829,8 @@ display_thread chỉ được tạo khi display_enabled = true; buffer chỉ t�
 
 Nếu màn hình lỗi trong runtime, display_thread khóa state_mutex, đặt display_fault = true, cập nhật last_progress, unlock, ghi log và ngừng gửi SPI. Thread tiếp tục vòng lặp heartbeat nhẹ mỗi 1 giây (cập nhật last_progress[DISPLAY_THREAD_INDEX] dưới state_mutex) cho đến khi shutdown để watchdog không nhầm lỗi TFT với worker bị treo; buffer vẫn do main sở hữu và chỉ được giải phóng sau khi join thread.
 
+led_thread đọc display_fault và chuyển LED sang chế độ SOS (mục 4.2) để người dùng có cảnh báo trực quan.
+
 Nếu màn hình lỗi ngay trong bootstrap, không tạo thread, không cấp phát buffer và tiếp tục vận hành gateway bằng LED/UART.
 
 Quyền sở hữu display resource:
@@ -767,8 +886,6 @@ WIFI_FSM_BOOT
                 |
                 v
         WIFI_FSM_SOFTAP_ACTIVE
-Mỗi transition chỉ xảy ra khi Wi-Fi manager đã hoàn tất transition trước. Nếu có nhiều request đến trong lúc đang chuyển đổi, manager xử lý theo chính sách ở mục 5.5.
-
 5.1. Khởi động gateway
 systemd khởi chạy gateway_app.
 
@@ -796,6 +913,8 @@ Connected: LED sáng liên tục.
 
 Disconnected/Soft AP: LED tắt.
 
+Display fault (bất kỳ trạng thái Wi-Fi): LED SOS (nháy nhanh).
+
 5.2. Chuyển Station → Soft AP
 Khi người dùng giữ nút ít nhất 5 giây:
 
@@ -813,23 +932,7 @@ wifi_manager_thread thức dậy và xử lý yêu cầu.
 
 Đặt wifi_fsm = WIFI_FSM_SOFTAP_PENDING.
 
-Dừng wpa_supplicant@wlan0.
-
-Xác nhận service đã dừng.
-
-Xóa cấu hình IP Station cũ nếu cần.
-
-Gán địa chỉ 192.168.4.1/24 cho wlan0.
-
-Khởi động hostapd.
-
-Kiểm tra hostapd active.
-
-Khởi động dnsmasq.
-
-Kiểm tra dnsmasq active.
-
-Sau khi cả hostapd và dnsmasq active, khóa state_mutex, cập nhật wifi_state = WIFI_SOFT_AP, wifi_fsm = WIFI_FSM_SOFTAP_ACTIVE và last_progress[WIFI_MANAGER_INDEX], sau đó unlock. Nếu một service không khởi động được, giữ WIFI_DISCONNECTED, ghi log và không quảng bá trạng thái Soft AP sẵn sàng.
+Gọi switch_to_softap_with_deadline() (pseudocode chi tiết ở mục 5.5).
 
 SSID được tạo theo device ID, lấy từ 4 byte cuối của MAC address wlan0.
 
@@ -867,33 +970,29 @@ Gửi request vào SystemState.
 
 Đặt wifi_fsm = WIFI_FSM_STATION_PENDING.
 
-Dừng hostapd.
-
-Dừng dnsmasq.
-
-Xác nhận hai service đã dừng.
-
-Lưu cấu hình Wi-Fi.
-
-Khởi động wpa_supplicant@wlan0.
-
-Yêu cầu DHCP client lấy IPv4.
-
-Kiểm tra trạng thái kết nối.
-
-Nếu thành công, cập nhật WIFI_CONNECTED, wifi_fsm = WIFI_FSM_STATION_ACTIVE.
-
-Nếu thất bại, cleanup Station và quay lại Soft AP.
+Gọi switch_to_station_with_deadline() (pseudocode chi tiết ở mục 5.5).
 
 Điều kiện xác nhận Station thành công:
 
-wpa_state=COMPLETED.
+wpa_state=COMPLETED (lấy bằng wpa_cli -i wlan0 status, parse dòng wpa_state=...).
 
-Interface wlan0 có IPv4 hợp lệ.
+Interface wlan0 có IPv4 hợp lệ (lấy bằng ip -4 -o addr show dev wlan0, parse dòng có inet).
 
-DHCP hoàn thành.
+DHCP hoàn thành (kiểm tra process dhclient đã exit với status 0, hoặc wpa_cli đã trả về COMPLETED + IP đã có).
 
 Không chỉ dựa vào wpa_state=COMPLETED, vì thiết bị có thể đã association nhưng chưa nhận được IP.
+
+Cơ chế kiểm tra trong deadline 20s:
+
+Vòng lặp poll với interval 1 giây, không exponential backoff (vì tổng deadline ngắn, 1s là hợp lý; nếu cần tối ưu CPU có thể 2s nhưng 1s đảm bảo phát hiện thành công sớm).
+
+Mỗi vòng: kiểm tra wpa_state + IPv4; nếu OK → return 0.
+
+Cập nhật heartbeat sau mỗi vòng để watchdog không nhầm là stale.
+
+Nếu hết 20s → return -ETIMEDOUT.
+
+Nếu dhclient exit với non-zero → return -EIO.
 
 5.4. Timeout, retry và xử lý lỗi Wi-Fi
 Sử dụng CLOCK_MONOTONIC kết hợp timerfd và poll() để kiểm soát timeout.
@@ -930,7 +1029,183 @@ Nếu chưa dừng, gửi SIGKILL.
 
 Gọi waitpid() để thu hồi tiến trình.
 
-5.5. Vòng lặp xử lý request của Wi-Fi manager
+5.5. Pseudocode chi tiết
+Helper chung: run_cmd_with_timeout()
+
+c
+/* Chạy argv[] qua fork+execvp, chờ tối đa timeout_sec.
+ * Trả 0 nếu exit code 0, -ETIMEDOUT nếu quá hạn, -EIO nếu exit != 0. */
+int run_cmd_with_timeout(char *const argv[], int timeout_sec)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    if (pid < 0) return -errno;
+
+    int status;
+    for (int i = 0; i < timeout_sec * 10; i++) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) {
+            if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
+                return 0;
+            return -EIO;
+        }
+        if (r < 0) return -errno;
+        usleep(100000); /* 100ms */
+    }
+    kill(pid, SIGTERM);
+    waitpid(pid, &status, 0);
+    return -ETIMEDOUT;
+}
+switch_to_softap_with_deadline()
+
+c
+int switch_to_softap_with_deadline(void)
+{
+    int retry = 0;
+
+    set_wifi_state(WIFI_DISCONNECTED, WIFI_FSM_SOFTAP_PENDING);
+
+retry_ap:
+    /* 1. Dừng wpa_supplicant */
+    if (run_cmd_with_timeout(
+            (char *[]){ "systemctl", "stop",
+                        "wpa_supplicant@wlan0", NULL }, 2) != 0)
+        syslog(LOG_WARNING, "wpa_supplicant stop failed");
+
+    /* 2. Xoá IP cũ */
+    run_cmd_with_timeout(
+        (char *[]){ "ip", "addr", "flush", "dev", "wlan0", NULL }, 2);
+
+    /* 3. Gán IP cho Soft AP */
+    if (run_cmd_with_timeout(
+            (char *[]){ "ip", "addr", "add",
+                        "192.168.4.1/24", "dev", "wlan0", NULL }, 2) != 0) {
+        syslog(LOG_ERR, "ip addr add failed");
+        return -EIO;
+    }
+
+    /* 4. Khởi động hostapd */
+    if (run_cmd_with_timeout(
+            (char *[]){ "systemctl", "start", "hostapd", NULL }, 10) != 0) {
+        syslog(LOG_ERR, "hostapd start failed");
+        goto retry_or_fail;
+    }
+
+    /* 5. Khởi động dnsmasq */
+    if (run_cmd_with_timeout(
+            (char *[]){ "systemctl", "start", "dnsmasq", NULL }, 10) != 0) {
+        syslog(LOG_ERR, "dnsmasq start failed");
+        run_cmd_with_timeout(
+            (char *[]){ "systemctl", "stop", "hostapd", NULL }, 2);
+        goto retry_or_fail;
+    }
+
+    /* 6. Xác nhận cả hai active */
+    if (run_cmd_with_timeout(
+            (char *[]){ "systemctl", "is-active",
+                        "--quiet", "hostapd", NULL }, 2) != 0 ||
+        run_cmd_with_timeout(
+            (char *[]){ "systemctl", "is-active",
+                        "--quiet", "dnsmasq", NULL }, 2) != 0) {
+        syslog(LOG_ERR, "hostapd/dnsmasq not active");
+        goto retry_or_fail;
+    }
+
+    /* 7. Cập nhật trạng thái Soft AP */
+    pthread_mutex_lock(&state_mutex);
+    state.wifi_state = WIFI_SOFT_AP;
+    state.wifi_fsm = WIFI_FSM_SOFTAP_ACTIVE;
+    clock_gettime(CLOCK_MONOTONIC,
+                  &state.last_progress[WIFI_MANAGER_INDEX]);
+    pthread_mutex_unlock(&state_mutex);
+
+    return 0;
+
+retry_or_fail:
+    if (++retry <= 2) {
+        int delay_ms = (retry == 1) ? 500 : 1000;
+        usleep(delay_ms * 1000);
+        goto retry_ap;
+    }
+    syslog(LOG_ERR, "Soft AP startup failed after 2 retries");
+    return -EIO;
+}
+switch_to_station_with_deadline(req)
+
+c
+int switch_to_station_with_deadline(const wifi_request_t *req)
+{
+    /* 1. Đặt state machine */
+    set_wifi_state(WIFI_CONNECTING, WIFI_FSM_STATION_PENDING);
+
+    /* 2. Dừng hostapd + dnsmasq */
+    if (run_cmd_with_timeout(
+            (char *[]){ "systemctl", "stop", "hostapd", NULL }, 2) != 0)
+        syslog(LOG_WARNING, "hostapd stop failed");
+    if (run_cmd_with_timeout(
+            (char *[]){ "systemctl", "stop", "dnsmasq", NULL }, 2) != 0)
+        syslog(LOG_WARNING, "dnsmasq stop failed");
+
+    /* 3. Lưu config (atomic) */
+    if (save_wifi_config(req) != 0) {
+        syslog(LOG_ERR, "save_wifi_config failed");
+        return -EIO;
+    }
+
+    /* 4. Cập nhật FSM + heartbeat */
+    set_wifi_state(WIFI_CONNECTING, WIFI_FSM_STATION_CONNECTING);
+
+    /* 5. Khởi động wpa_supplicant */
+    if (run_cmd_with_timeout(
+            (char *[]){ "systemctl", "start",
+                        "wpa_supplicant@wlan0", NULL }, 5) != 0) {
+        syslog(LOG_ERR, "wpa_supplicant start failed");
+        return -EIO;
+    }
+
+    /* 6. Yêu cầu DHCP (chạy nền hoặc dùng wpa_cli) */
+    if (run_cmd_with_timeout(
+            (char *[]){ "dhclient", "-1", "wlan0", NULL }, 20) != 0) {
+        syslog(LOG_ERR, "dhclient failed");
+        return -EIO;
+    }
+
+    /* 7. Poll kiểm tra station state + IP trong deadline */
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+
+    while (1) {
+        /* wpa_state=COMPLETED? */
+        int wpa_ok = check_wpa_state_completed("wlan0");
+
+        /* Có IPv4 hợp lệ? */
+        int ip_ok = check_ipv4_valid("wlan0");
+
+        if (wpa_ok && ip_ok)
+            return 0;
+
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        double elapsed = (now.tv_sec - start.tv_sec)
+                       + (now.tv_nsec - start.tv_nsec) / 1e9;
+        if (elapsed >= 20.0)
+            return -ETIMEDOUT;
+
+        /* Heartbeat sau mỗi vòng */
+        pthread_mutex_lock(&state_mutex);
+        clock_gettime(CLOCK_MONOTONIC,
+                      &state.last_progress[WIFI_MANAGER_INDEX]);
+        pthread_mutex_unlock(&state_mutex);
+
+        sleep(1); /* interval 1s */
+    }
+}
+check_wpa_state_completed() và check_ipv4_valid() dùng popen() với wpa_cli -i wlan0 status / ip -4 -o addr show dev wlan0, parse output; hoặc dùng netlink nếu muốn tránh popen.
+
+Vòng lặp xử lý request của Wi-Fi manager:
+
 Chính sách request:
 
 Nếu đồng thời có yêu cầu Soft AP và Wi-Fi config, ưu tiên Soft AP.
@@ -939,7 +1214,9 @@ Yêu cầu Wi-Fi config được giữ lại cho vòng xử lý kế tiếp (kh�
 
 Nếu có nhiều POST /wifi-config trước khi manager lấy request, áp dụng last request wins: request mới ghi đè request cũ trong state.request_wifi, wifi_config_pending vẫn true.
 
-Kiểm soát khi pending đã bật: Khi wifi_config_pending == true, webserver từ chối POST mới bằng HTTP 409 Conflict (hoặc 429 Too Many Requests) và trả body thông báo "Đang xử lý cấu hình trước, vui lòng đợi". Điều này tránh ghi đè giữa lúc manager đang copy request_wifi ra biến local, đồng thời bảo vệ người dùng khỏi mất cấu hình do POST liên tiếp.
+Kiểm soát khi pending đã bật: Khi wifi_config_pending == true, webserver từ chối POST mới bằng HTTP 409 Conflict và trả body thông báo "Đang xử lý cấu hình trước, vui lòng đợi". Điều này tránh ghi đè giữa lúc manager đang copy request_wifi ra biến local, đồng thời bảo vệ người dùng khỏi mất cấu hình do POST liên tiếp.
+
+Không có timeout tự clear pending: pending chỉ được clear khi manager đã copy request ra biến local và xử lý xong. Nếu manager bị kẹt (watchdog phát hiện), toàn bộ hệ thống shutdown và systemd restart. Người dùng không cần chờ pending tự clear.
 
 Sau khi manager copy request_wifi ra biến local và clear wifi_config_pending, webserver có thể nhận POST mới.
 
@@ -995,10 +1272,7 @@ for (;;) {
 
     if (!do_softap && state.wifi_config_pending) {
         req = state.request_wifi;
-
-        secure_zero(&state.request_wifi,
-                    sizeof(state.request_wifi));
-
+        secure_zero(&state.request_wifi, sizeof(state.request_wifi));
         state.wifi_config_pending = false;
         do_wifi_config = true;
     }
@@ -1016,40 +1290,12 @@ for (;;) {
         } else {
             set_wifi_state(WIFI_DISCONNECTED,
                            WIFI_FSM_SOFTAP_PENDING);
-
-            /* Cleanup Station, then return to Soft AP. */
             switch_to_softap_with_deadline();
         }
 
         secure_zero(&req, sizeof(req));
     }
 }
-Xử lý trạng thái khi Station thất bại:
-
-Khi switch_to_station_with_deadline() trả về mã lỗi do sai password, lỗi association hoặc DHCP timeout:
-
-Wi-Fi manager khóa state_mutex.
-
-Đặt wifi_state = WIFI_DISCONNECTED, wifi_fsm = WIFI_FSM_SOFTAP_PENDING.
-
-Cập nhật last_progress[WIFI_MANAGER_INDEX] bằng CLOCK_MONOTONIC.
-
-Unlock state_mutex.
-
-Cleanup các service và cấu hình Station đang hoạt động.
-
-Gọi switch_to_softap_with_deadline() để chuyển về Soft AP.
-
-Chỉ sau khi hostapd và dnsmasq đã active thành công mới đặt wifi_state = WIFI_SOFT_AP, wifi_fsm = WIFI_FSM_SOFTAP_ACTIVE.
-
-Như vậy LED và display có thể phản ánh trạng thái DISCONNECTED trong giai đoạn cleanup Station. Không đặt WIFI_SOFT_AP trước khi AP thực sự sẵn sàng.
-
-Wi-Fi manager là thread duy nhất thực hiện các bước chuyển đổi này. Webserver chỉ gửi request và không tự ý thay đổi trạng thái Wi-Fi.
-
-set_wifi_state(state, fsm) khóa state_mutex, cập nhật wifi_state, wifi_fsm, cập nhật last_progress[WIFI_MANAGER_INDEX] bằng clock_gettime(CLOCK_MONOTONIC, ...), rồi unlock. update_station_info_and_state(WIFI_CONNECTED, WIFI_FSM_STATION_ACTIVE) lấy SSID/IP thực tế từ interface trước, sau đó cập nhật SSID, IP, trạng thái và FSM trong cùng một critical section.
-
-switch_to_station_with_deadline() đặt WIFI_CONNECTING, wifi_fsm = WIFI_FSM_STATION_CONNECTING trước khi bắt đầu chuyển đổi và trả 0 chỉ khi wpa_state=COMPLETED cùng IPv4 hợp lệ; trả mã lỗi khi lệnh service, association hoặc DHCP thất bại/timeout. Wi-Fi manager là nơi duy nhất quyết định fallback. Mỗi lần hoàn tất một bước tiến triển hoặc chuyển trạng thái đều cập nhật last_progress[WIFI_MANAGER_INDEX] dưới state_mutex.
-
 5.6. Lưu và tự kết nối lại Wi-Fi (P1-M6)
 File cấu hình:
 
@@ -1083,6 +1329,7 @@ Giá trị magic:
 
 c
 #define WIFI_CONFIG_MAGIC 0x47575431
+#define WIFI_CONFIG_VERSION 1
 Quy trình ghi file:
 
 So sánh cấu hình mới với cấu hình cũ.
@@ -1105,24 +1352,71 @@ Mở thư mục cha và gọi fsync(dir_fd).
 
 Chỉ xác nhận lưu thành công khi các bước trên hoàn tất.
 
-Quy trình kiểm tra lúc boot:
+Quy trình kiểm tra lúc boot (ví dụ CRC32):
 
-Đọc file cấu hình.
+c
+int load_wifi_config(wifi_request_t *out)
+{
+    struct wifi_config_file cfg;
+    int fd = open("/etc/devlinux/wifi.conf", O_RDONLY);
+    if (fd < 0) return -ENOENT;
 
-Kiểm tra magic.
+    if (read(fd, &cfg, sizeof(cfg)) != (ssize_t)sizeof(cfg)) {
+        close(fd);
+        return -EINVAL;
+    }
+    close(fd);
 
-Kiểm tra version.
+    /* 1. Kiểm tra magic */
+    if (cfg.magic != WIFI_CONFIG_MAGIC) {
+        syslog(LOG_ERR, "wifi.conf: bad magic");
+        backup_bad_config();
+        return -EINVAL;
+    }
 
-Kiểm tra data length.
+    /* 2. Kiểm tra version */
+    if (cfg.version != WIFI_CONFIG_VERSION) {
+        syslog(LOG_ERR, "wifi.conf: unsupported version");
+        backup_bad_config();
+        return -EINVAL;
+    }
 
-Kiểm tra null terminator.
+    /* 3. Kiểm tra data_len */
+    if (cfg.data_len > sizeof(cfg.ssid) + sizeof(cfg.password)) {
+        syslog(LOG_ERR, "wifi.conf: bad data_len");
+        backup_bad_config();
+        return -EINVAL;
+    }
 
-Tính và kiểm tra CRC32.
+    /* 4. Kiểm tra null terminator */
+    if (cfg.ssid[32] != '\0' || cfg.password[64] != '\0') {
+        syslog(LOG_ERR, "wifi.conf: missing null terminator");
+        backup_bad_config();
+        return -EINVAL;
+    }
 
-Nếu hợp lệ, sử dụng cấu hình.
+    /* 5. Tính và so sánh CRC32
+     * CRC32(magic + version + data_len + ssid + password) */
+    uint32_t crc = 0;
+    crc = crc32(crc, (void *)&cfg.magic, sizeof(cfg.magic));
+    crc = crc32(crc, (void *)&cfg.version, sizeof(cfg.version));
+    crc = crc32(crc, (void *)&cfg.data_len, sizeof(cfg.data_len));
+    crc = crc32(crc, (void *)cfg.ssid, sizeof(cfg.ssid));
+    crc = crc32(crc, (void *)cfg.password, sizeof(cfg.password));
 
-Nếu không hợp lệ, backup file lỗi và chuyển sang Soft AP.
+    if (crc != cfg.crc32) {
+        syslog(LOG_ERR, "wifi.conf: CRC mismatch (0x%x != 0x%x)",
+               crc, cfg.crc32);
+        backup_bad_config();
+        secure_zero(&cfg, sizeof(cfg));
+        return -EINVAL;
+    }
 
+    memcpy(out->ssid, cfg.ssid, sizeof(cfg.ssid));
+    memcpy(out->password, cfg.password, sizeof(cfg.password));
+    secure_zero(&cfg, sizeof(cfg));
+    return 0;
+}
 File backup:
 
 text
@@ -1132,7 +1426,7 @@ Nếu backup cũ tồn tại, đổi tên thành .bak.1 trước khi lưu bản 
 CRC32 chỉ phát hiện corruption ngoài ý muốn, không phải phương pháp mã hóa password. File vẫn cần permission 0600 và quyền truy cập root.
 
 6. Thiết kế Webserver
-6.1. Giao thức và cách triển khai
+6.1. Giao thức, poll array và vòng lặp accept
 HTTP thô trên TCP socket bằng C.
 
 Không sử dụng Flask, Express hoặc framework web.
@@ -1147,7 +1441,35 @@ Mỗi response gồm status line, header và body.
 
 Có Content-Length và Connection: close.
 
-Webserver sử dụng poll() để kiểm tra listen socket, timeout 500ms nhằm đảm bảo thread có thể thoát khi shutdown.
+Webserver sử dụng poll() trên một poll array gồm:
+
+listen_fd (POLLIN): có kết nối mới.
+
+Khi đang xử lý client: thêm client_fd vào array với POLLIN để đọc request, timeout 500ms.
+
+Timeout 500ms đảm bảo thread có thể thoát khi shutdown (kiểm tra running mỗi vòng poll).
+
+c
+struct pollfd fds[2];
+fds[0].fd = listen_fd;
+fds[0].events = POLLIN;
+
+while (running) {
+    int n = poll(fds, 1, 500);
+    if (n < 0) {
+        if (errno == EINTR) continue;
+        break;
+    }
+    if (n == 0) continue; /* timeout: kiểm tra running */
+
+    if (fds[0].revents & POLLIN) {
+        int client_fd = accept(listen_fd, NULL, NULL);
+        if (client_fd < 0) continue;
+        handle_client(client_fd); /* đọc request, xử lý, trả response */
+        close(client_fd);
+    }
+}
+Trong handle_client(), dùng thêm poll() với timeout 500ms trên client_fd để đọc request có kiểm soát, kết hợp timeout tổng 5 giây/request.
 
 Giới hạn request:
 
@@ -1165,12 +1487,34 @@ Parser thực hiện:
 
 Tách METHOD và PATH.
 
-Đọc header.
+Đọc header lần lượt đến dòng trống "" (empty line) — tối đa 2048 bytes.
 
-Xác định Content-Length.
+Tìm dòng Content-Length: N (parse số).
 
-Đọc body theo buffer hội tụ: cấp phát buffer tạm 4096 bytes, lặp recv() cho đến khi đủ Content-Length hoặc đạt giới hạn. Nếu tổng vượt 4096 bytes → trả 413. Nếu recv() timeout hoặc client đóng kết nối giữa chừng → trả 400.
+Đọc body theo buffer hội tụ (pseudocode):
 
+c
+char body_buf[4096];
+size_t total = 0;
+
+while (total < (size_t)N && total < sizeof(body_buf)) {
+    ssize_t n = read(client_fd, body_buf + total,
+                     sizeof(body_buf) - total);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+            continue; /* đã set timeout 2s trên socket */
+        return 400;  /* lỗi đọc */
+    }
+    if (n == 0) {
+        /* client đóng giữa chừng */
+        if (total < (size_t)N) return 400;
+        break;
+    }
+    total += n;
+}
+
+if (total > sizeof(body_buf)) return 413;
+if (total < (size_t)N)        return 400;
 Decode URL-encoded form.
 
 Validate dữ liệu.
@@ -1309,7 +1653,7 @@ request_wifi	Web ghi; Wi-Fi manager đọc	state_mutex
 running	Main ghi; worker đọc	state_mutex
 relay_fd	Main mở; web sử dụng	relay_fd_mutex
 Wi-Fi services	Wi-Fi manager	Single-thread ownership
-7.2. Quy tắc đồng bộ
+7.2. Quy tắc đồng bộ và TOCTOU
 Không đọc hoặc ghi dữ liệu dùng chung nếu chưa khóa state_mutex.
 
 Khi cần hiển thị hoặc gửi HTTP response, copy snapshot vào biến cục bộ rồi unlock mutex.
@@ -1330,9 +1674,15 @@ Main là chủ sở hữu tài nguyên; worker chỉ mượn tài nguyên trong 
 
 Không giữ đồng thời state_mutex và relay_fd_mutex.
 
-Snapshot dùng chung để tránh TOCTOU:
+TOCTOU — Time-of-check-to-time-of-use:
 
-Định nghĩa struct snapshot và hàm dùng chung:
+Scenario: Webserver thread A đọc relay_state[0] == 0 (OFF) dưới state_mutex, unlock. Ngay sau đó, một HTTP request khác (nếu có nhiều client) hoặc một update từ display/web khác cập nhật relay_state[0] = 1 (ON). Thread A render HTTP response dùng giá trị cũ 0 → response hiển thị relay OFF, nhưng thực tế relay ON.
+
+Giải pháp: Mỗi lần tạo response, thread A gọi system_take_snapshot() để copy toàn bộ trạng thái liên quan (wifi_state, wifi_fsm, ssid, ip, ap_ssid, relay_state[4]) dưới một critical section duy nhất, sau đó unlock và chỉ dùng snapshot. Snapshot là ảnh chụp nhất quán tại một thời điểm; request kế tiếp lấy snapshot mới.
+
+Lợi ích: Tránh lỗi "đọc nửa này, ghi nửa kia" và tránh phải giữ mutex xuyên suốt I/O.
+
+Snapshot dùng chung:
 
 c
 typedef struct {
@@ -1365,8 +1715,6 @@ Webserver gọi system_take_snapshot() trước khi tạo HTTP response.
 display_thread gọi system_take_snapshot() trước khi render TFT.
 
 Sau khi có snapshot, không đọc trực tiếp SystemState nữa.
-
-Snapshot là ảnh chụp nhất quán tại một thời điểm. Nếu trạng thái thay đổi ngay sau unlock, request/render kế tiếp sẽ lấy snapshot mới; không giữ mutex xuyên suốt I/O.
 
 Nhờ hàm dùng chung, tránh được lỗi copy thiếu trường hoặc sai trường khi thêm trường mới vào SystemState.
 
@@ -1442,14 +1790,38 @@ Main chỉ kiểm tra worker đã tạo thành công. Nếu display_enabled = fa
 
 Mỗi worker cập nhật timestamp của chính nó dưới state_mutex khi hoàn thành một bước tiến triển thực sự.
 
-Ví dụ:
+Ví dụ cập nhật heartbeat:
 
 Worker	Thời điểm cập nhật heartbeat
-btn_thread	Sau khi xử lý event hoặc hoàn thành một chu kỳ poll
-wifi_manager_thread	Sau bootstrap, sau mỗi bước chuyển Wi-Fi và sau mỗi lần timed wait
-led_thread	Sau khi kiểm tra trạng thái và hoàn thành chu kỳ điều khiển LED
+btn_thread	Sau khi xử lý event (cặp FALLING/RISING hoặc loại bỏ bounce) hoặc sau mỗi chu kỳ poll
+wifi_manager_thread	Sau bootstrap, sau mỗi bước chuyển Wi-Fi và sau mỗi lần timed wait 5s
+led_thread	Sau khi kiểm tra trạng thái và hoàn thành chu kỳ điều khiển LED 100ms
 display_thread	Sau khi hoàn thành snapshot/render hoặc mỗi 1 giây khi display_fault
 webserver_thread	Sau khi hoàn thành request hoặc chu kỳ poll socket
+Code mẫu led_thread cập nhật heartbeat sau mỗi chu kỳ:
+
+c
+while (1) {
+    pthread_mutex_lock(&state_mutex);
+    int running = state.running;
+    wifi_state_t ws = state.wifi_state;
+    bool dfault = state.display_fault;
+    clock_gettime(CLOCK_MONOTONIC,
+                  &state.last_progress[LED_THREAD_INDEX]);
+    pthread_mutex_unlock(&state_mutex);
+
+    if (!running) break;
+
+    int target_mode = dfault ? LED_SOS
+                    : (ws == WIFI_CONNECTING) ? LED_BLINK
+                    : (ws == WIFI_CONNECTED)  ? LED_ON
+                                              : LED_OFF;
+    if (target_mode != current_mode) {
+        write(led_fd, &target_mode, sizeof(target_mode));
+        current_mode = target_mode;
+    }
+    usleep(100 * 1000); /* 100ms */
+}
 Cơ chế giám sát:
 
 Main kiểm tra watchdog mỗi 5 giây.
@@ -1506,7 +1878,7 @@ Relay ID không hợp lệ	Driver trả -EINVAL
 Hai request relay đồng thời	Serialize ioctl bằng relay_fd_mutex
 Relay active-low	Cấu hình polarity theo phần cứng thực tế
 SPI không tồn tại lúc boot	Retry 5 lần, sau đó fallback sang LED/UART
-TFT không phản hồi	Ghi log, disable display và tiếp tục vận hành gateway; display_thread heartbeat mỗi 1 giây
+TFT không phản hồi	Ghi log, disable display và tiếp tục vận hành gateway; display_thread heartbeat mỗi 1 giây; LED chuyển SOS
 HTTP body vượt 4096 bytes	Trả HTTP 413
 HTTP request sai định dạng	Trả HTTP 400
 Endpoint không tồn tại	Trả HTTP 404
@@ -1520,12 +1892,25 @@ Station thất bại khi boot hoặc cấu hình mới	Đặt WIFI_DISCONNECTED/
 SPI hoặc GPIO DC/RESET lỗi khi bootstrap	Retry tối đa 5 lần; display_enabled=false, không cấp phát buffer/không tạo display_thread; tiếp tục bằng LED/UART
 BLK không có GPIO điều khiển	Đặt BLK_ENABLED=0; backlight theo kết nối cố định của module, không cần GPIO12
 BLK nối GPIO12	Đặt BLK_ENABLED=1; bật GPIO12 trong khởi tạo TFT và giữ sáng ở cả hai mode
+Display fault runtime	display_fault = true; LED chuyển SOS; display_thread heartbeat 1s để watchdog không nhầm
 8.1. Shutdown sequence
 Signal handler chỉ đặt:
 
 c
 volatile sig_atomic_t stop_requested = 1;
 Không gọi mutex, printf, close hoặc hàm không async-signal-safe trong signal handler.
+
+Signal handling response time:
+
+Main không sleep blocking 5 giây mà dùng clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next_check, NULL).
+
+Khi SIGTERM đến, nanosleep trả EINTR → main break ngay khỏi vòng sleep và kiểm tra stop_requested.
+
+Vì vậy shutdown response time ≤ 1 giây (thời gian tối đa để nanosleep bị ngắt phụ thuộc kernel, thực tế < 100ms).
+
+Trong khi chờ pthread_cond_timedwait ở worker, state_cond được broadcast → worker thức ngay và kiểm tra running.
+
+Trong khi chờ poll() ở webserver, timeout 500ms đảm bảo worker thức muộn nhất 500ms sau khi running = false.
 
 Main thread — Supervisor shutdown:
 
@@ -1547,23 +1932,13 @@ Gọi pthread_cond_broadcast(&state_cond).
 
 Unlock state_mutex.
 
-Chờ các worker kết thúc, có timeout.
+Dừng các tiến trình Wi-Fi con (nếu còn) bằng SIGTERM + waitpid() timeout 2s, sau đó SIGKILL nếu cần. Việc này có thể giao cho wifi_manager_thread tự làm trong vòng lặp của nó; nếu wifi_manager_thread đã chết, main làm trực tiếp.
 
-Join từng worker đã tạo thành công.
+Join từng worker với timeout 10 giây (pthread_timedjoin_np()).
 
-Giải phóng tài nguyên sau khi tất cả worker đã join.
+Nếu worker không thoát trong 10s, ghi log cảnh báo worker X không thoát sau 10s, có thể deadlock, sau đó vẫn gọi pthread_join() blocking để đảm bảo không free tài nguyên khi worker còn dùng. Nếu vẫn không thoát, main thoát với mã lỗi và để systemd restart qua TimeoutStopSec=15.
 
-Join có timeout:
-
-Để tránh treo toàn bộ TimeoutStopSec của systemd khi một worker bị kẹt trong syscall dài:
-
-Main dùng pthread_timedjoin_np() với timeout 10 giây cho mỗi worker.
-
-Nếu worker không thoát trong 10 giây, ghi log cảnh báo worker X không thoát sau 10s, có thể deadlock.
-
-Sau đó main vẫn gọi pthread_join() (blocking) cho worker đó để đảm bảo không free tài nguyên khi worker còn dùng. Nếu vẫn không thoát, main thoát với mã lỗi và để systemd restart qua TimeoutStopSec=15.
-
-Lưu ý: spidev và một số syscall là đồng bộ trong kernel, userspace không thể cưỡng bức ngắt. Vì vậy timeout trên read/write/ioctl là bắt buộc; TimeoutStopSec=15 của systemd là giới hạn bảo vệ bên ngoài cuối cùng.
+Giải phóng tài nguyên (đóng FD, release GPIO, free display_buffer) chỉ sau khi tất cả worker đã join.
 
 Pseudocode main thread:
 
@@ -1593,36 +1968,22 @@ int main(void)
                                       TIMER_ABSTIME,
                                       &next_check,
                                       NULL);
-
-            if (ret == EINTR) {
-                break;
-            }
-
-            if (ret != 0) {
-                break;
-            }
-
+            if (ret == EINTR) break;
+            if (ret != 0) break;
             break;
         }
 
-        if (stop_requested || fatal_worker_stall) {
-            break;
-        }
+        if (stop_requested || fatal_worker_stall) break;
 
         watchdog_check_workers();
     }
 
     pthread_mutex_lock(&state_mutex);
-
     state.running = false;
     state.wifi_config_pending = false;
     state.softap_requested = false;
-
-    secure_zero(&state.request_wifi,
-                sizeof(state.request_wifi));
-
+    secure_zero(&state.request_wifi, sizeof(state.request_wifi));
     pthread_cond_broadcast(&state_cond);
-
     pthread_mutex_unlock(&state_mutex);
 
     /* Join with bounded timeout, then blocking join as fallback. */
@@ -1633,8 +1994,36 @@ int main(void)
     if (web_created)     join_with_warn(web_tid, "webserver_thread");
 
     /* Release resources only after all workers have joined. */
+    if (btn_fd >= 0) close(btn_fd);
+    if (led_fd >= 0) close(led_fd);
+    if (relay_fd >= 0) close(relay_fd);
+    if (listen_fd >= 0) close(listen_fd);
+    if (display_enabled) {
+        if (spi_fd >= 0) close(spi_fd);
+        gpiod_line_release(dc_line);
+        gpiod_line_release(reset_line);
+        if (blk_line) gpiod_line_release(blk_line);
+        gpiod_chip_close(gpio_chip);
+        free(display_buffer);
+    }
 
     return fatal_worker_stall ? 1 : 0;
+}
+join_with_warn():
+
+c
+void join_with_warn(pthread_t tid, const char *name)
+{
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 10;
+
+    int ret = pthread_timedjoin_np(tid, NULL, &deadline);
+    if (ret == ETIMEDOUT) {
+        syslog(LOG_WARNING,
+               "%s không thoát sau 10s, có thể deadlock", name);
+        pthread_join(tid, NULL);  /* blocking fallback */
+    }
 }
 Nguyên tắc:
 
@@ -1653,14 +2042,58 @@ spidev là syscall đồng bộ; userspace không thể đảm bảo ngắt cư�
 9. Bảng đối chiếu Requirement Coverage
 Requirement ID	Mô tả ngắn	Đề cập ở mục	Ghi chú
 P1-M1	Driver nút nhấn, GPIO interrupt, giữ ≥5s	2, 3, 4.1, 5.2	GPIO17 IRQ hai cạnh; userspace đo thời gian bằng monotonic timestamp; debounce 20ms bằng ktime
-P1-M2	Driver LED 3 trạng thái	2, 3, 4.2, 5.1	OFF / ON / BLINK 500ms; timer/workqueue
+P1-M2	Driver LED 3 trạng thái	2, 3, 4.2, 5.1	OFF / ON / BLINK 500ms; timer/workqueue; thêm LED SOS khi display_fault
 P1-M3	Driver 4 relay	2, 3, 4.3, 6.5	GPIO5/6/13/16; ioctl điều khiển độc lập; kiểm tra ID
-P1-M4	Chuyển đổi Soft AP ↔ Station	1, 2, 5.0–5.5	Wi-Fi manager quản lý hostapd, dnsmasq, wpa_supplicant; timeout, retry có backoff, fallback; state machine rõ ràng
-P1-M5	Webserver (config Wi-Fi + điều khiển relay)	1, 2, 6	HTTP thô qua TCP socket; form Wi-Fi và 4 endpoint relay; recv buffer hội tụ; 409 khi pending
-P1-M6	Lưu Wi-Fi, tự kết nối lại	5.1, 5.3, 5.6, 8	Atomic rename, fsync, magic, version, CRC32; tự kết nối khi boot
+P1-M4	Chuyển đổi Soft AP ↔ Station	1, 2, 5.0–5.5	Wi-Fi manager quản lý hostapd, dnsmasq, wpa_supplicant; timeout, retry có backoff, fallback; state machine rõ ràng; pseudocode chi tiết
+P1-M5	Webserver (config Wi-Fi + điều khiển relay)	1, 2, 6	HTTP thô qua TCP socket; form Wi-Fi và 4 endpoint relay; recv buffer hội tụ; poll array; 409 khi pending
+P1-M6	Lưu Wi-Fi, tự kết nối lại	5.1, 5.3, 5.6, 8	Atomic rename, fsync, magic, version, CRC32; tự kết nối khi boot; ví dụ CRC32 boot check
 P1-M7	Màn hình hiển thị đúng 2 trạng thái	1, 2, 3, 4.4	TFT ST7789 SPI0: Station hiển thị SSID/IP; Soft AP hiển thị SSID AP và địa chỉ cấu hình
-P1-M8	LED phản ánh đúng trạng thái realtime	2, 4.2, 5.1	Connecting: nháy; Connected: sáng; Disconnected/Soft AP: tắt
+P1-M8	LED phản ánh đúng trạng thái realtime	2, 4.2, 5.1	Connecting: nháy; Connected: sáng; Disconnected/Soft AP: tắt; Display fault: SOS
 P1-M9	systemd service	1, 2, 8	Tự khởi động, xử lý SIGTERM, join worker có timeout, cleanup và restart khi lỗi
+10. Testing Strategy
+Ngoài yêu cầu M1–M9, chiến lược test được khuyến nghị để phát hiện bug sớm:
 
-10. Rủi ro em thấy khó nhất trong project này
-Rủi ro lớn nhất là chuyển đổi ổn định giữa Soft AP và Station, đặc biệt khi Wi-Fi sai mật khẩu hoặc DHCP không cấp được IP; cần kiểm soát timeout, retry có backoff, dừng đúng các service và fallback về Soft AP. State machine wifi_fsm giúp kiểm soát thứ tự chuyển đổi và tránh xử lý chồng chéo. Phần driver GPIO interrupt và đồng bộ trạng thái giữa các thread cũng cần kiểm thử kỹ để tránh race condition; snapshot dùng chung system_take_snapshot() giúp giảm lỗi copy. Với màn hình ST7789, cần kiểm tra đúng trình tự khởi tạo, SPI mode, tốc độ clock, định dạng RGB565 và timing của các chân DC/RESET để tránh màn hình trắng hoặc hiển thị sai màu.
+10.1. Test driver độc lập trước khi ghép toàn bộ:
+
+Button driver: Compile module, load bằng insmod/modprobe; kiểm tra /dev/gw_btn xuất hiện; dùng chương trình userspace nhỏ đọc event; nhấn nút và quan sát timestamp monotonic + loại cạnh.
+
+LED driver: echo 0/1/2 > /dev/gw_led hoặc chương trình nhỏ ghi mode; quan sát LED GPIO27 sáng/tắt/nháy.
+
+Relay driver: Chương trình nhỏ gọi ioctl(GW_RELAY_IOC_SET) với 4 relay; đo điện áp/nghe click relay. Kiểm tra EINVAL khi ID=0/5.
+
+Display: Chương trình nhỏ mở /dev/spidev0.0, gửi chuỗi khởi tạo ST7789, fill màu đỏ/xanh/lá để xác nhận màu RGB565 đúng. Kiểm tra DC/RESET timing bằng oscilloscope hoặc logic analyzer nếu có.
+
+10.2. Test chuyển Wi-Fi trên console (không qua app):
+
+Từ shell: systemctl stop wpa_supplicant@wlan0, ip addr add 192.168.4.1/24 dev wlan0, systemctl start hostapd, systemctl start dnsmasq; kết nối điện thoại vào SSID, ping 192.168.4.1.
+
+Ngược lại: systemctl stop hostapd dnsmasq, systemctl start wpa_supplicant@wlan0, dhclient -1 wlan0, wpa_cli status, ip -4 addr show wlan0.
+
+Ghi lại thời gian từng bước để hiệu chỉnh timeout trong code (10s/20s có phù hợp không).
+
+10.3. Test webserver bằng curl trước khi ghép:
+
+curl -v http://192.168.4.1:8080/ (Soft AP) — nhận form HTML.
+
+curl -v -d "ssid=test&password=12345678" http://192.168.4.1:8080/wifi-config — kiểm tra 200/409.
+
+curl -v -d "state=on" http://192.168.4.1:8080/relay/1 — kiểm tra relay click + response.
+
+curl -v -d "state=invalid" ... — kiểm tra 400.
+
+curl -v --data-binary @bigfile ... — kiểm tra 413.
+
+10.4. Test tích hợp:
+
+Chạy gateway_app dưới systemd; dùng journalctl -u devlinux-gateway -f theo dõi log.
+
+Test kịch bản: boot không có config → Soft AP; cấu hình qua web → Station; giữ nút 5s → Soft AP; mất Wi-Fi → reconnect.
+
+Test shutdown: systemctl stop devlinux-gateway; đo thời gian thoát; kiểm tra không có FD leak (lsof -p <pid> trước khi thoát).
+
+Test watchdog: tạm thời gây kẹt một worker (ví dụ thêm sleep(60) vào led_thread), quan sát main phát hiện stale sau 30s và shutdown.
+
+Test TFT fault: ngắt dây MOSI hoặc SPI clock trong runtime; quan sát display_fault=true, LED SOS, gateway vẫn phục vụ HTTP.
+
+11. Rủi ro em thấy khó nhất trong project này
+Rủi ro lớn nhất là chuyển đổi ổn định giữa Soft AP và Station, đặc biệt khi Wi-Fi sai mật khẩu hoặc DHCP không cấp được IP; cần kiểm soát timeout, retry có backoff, dừng đúng các service và fallback về Soft AP. State machine wifi_fsm giúp kiểm soát thứ tự chuyển đổi và tránh xử lý chồng chéo. Phần driver GPIO interrupt và đồng bộ trạng thái giữa các thread cũng cần kiểm thử kỹ để tránh race condition; snapshot dùng chung system_take_snapshot() giúp giảm lỗi copy. Với màn hình ST7789, cần kiểm tra đúng trình tự khởi tạo, SPI mode, tốc độ clock, định dạng RGB565 và timing của các chân DC/RESET để tránh màn hình trắng hoặc hiển thị sai màu. Cuối cùng, việc đảm bảo shutdown êm (không leak FD/GPIO, không để zombie process Wi-Fi) đòi hỏi test kỹ với nhiều kịch bản SIGTERM/SIGINT.
