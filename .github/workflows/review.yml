@@ -9,7 +9,7 @@ jobs:
   review:
     name: Claude Agent Review
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 15
 
     permissions:
       pull-requests: write
@@ -33,15 +33,21 @@ jobs:
 
       # 1c. Add labels to PR based on branch name (dynamic, no hard-coding)
       - name: Add labels to PR
+        env:
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python3 << 'EOF'
+          import os
           import re
           import requests
 
-          BRANCH = "${{ github.event.pull_request.head.ref }}"
-          PR_NUMBER = ${{ github.event.pull_request.number }}
-          REPO = "${{ github.repository }}"
-          TOKEN = "${{ secrets.GITHUB_TOKEN }}"
+          BRANCH = os.environ["BRANCH"]
+          PR_NUMBER = int(os.environ["PR_NUMBER"])
+          REPO = os.environ["REPO"]
+          TOKEN = os.environ["TOKEN"]
 
           # Parse branch: either
           #   - subject/course/student/session-XX (homework)
@@ -109,4 +115,5 @@ jobs:
           PR_TITLE:          ${{ github.event.pull_request.title }}
           STUDENT_CODE_PATH: student-code
           BASE_CODE_PATH:    base-code
-        run: python reviewer-core/reviewer/review_pr.py
+          ANTHROPIC_LOG:     info
+        run: python -u reviewer-core/reviewer/review_pr.py
