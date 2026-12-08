@@ -4,6 +4,7 @@
  * Neu board la v1.1: sua LED_GPIO thanh 38. Can kiem tra board thuc te.
  * Cong UART: nhap lenh va echo. Cong USB native: nap code va xem log.
  */
+// sua loi
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -15,7 +16,7 @@
 #include "esp_log.h"
 #include "led_strip.h"
 
-#define TEST
+
 #define UART_PORT        UART_NUM_0
 #define UART_TX_PIN      43
 #define UART_RX_PIN      44
