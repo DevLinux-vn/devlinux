@@ -41,9 +41,18 @@ flowchart TB
 | `sh_oled_thread` | Thread | Đọc chế độ, SSID và IP, cập nhật OLED | Sau khi khởi tạo I2C | Khi có cờ dừng |
 | `sh_web_thread` | Thread | Nhận HTTP, gửi `WIFI_CONFIG`, đọc trạng thái mạng và cập nhật relay | Khi socket và relay sẵn sàng | Khi có cờ dừng |
 
-Dự kiến bật `smarthome-gateway.service` cùng hệ thống, đặt `Restart=on-failure`
-và cho phép khởi động khi chưa có mạng. Khi dừng, `main` sẽ đánh thức các luồng,
-chờ chúng kết thúc bằng `pthread_join()` rồi đóng các thiết bị.
+Dự kiến bật `smarthome-gateway.service` cùng hệ thống với `Restart=on-failure`.
+Gateway có thể khởi động khi chưa có Wi-Fi.
+
+1. `main` khởi tạo khóa và hàng đợi, mở lần lượt ba device nút, LED, relay
+   và đọc `RELAY_GET_ALL` để lấy trạng thái ban đầu. Sau đó mở `/dev/i2c-1`
+   và tạo socket lắng nghe `listen_fd` trên cổng 8080.
+2. Khi đủ tài nguyên, `main` gọi `pthread_create()` lần lượt cho `button_thread`,
+   `led_thread`, `sh_oled_thread` và `sh_web_thread`, rồi bắt đầu chọn chế độ mạng.
+3. Khi nhận SIGTERM hoặc gặp lỗi khởi tạo, `main` đóng hàng đợi, đặt cờ dừng,
+   đánh thức và `pthread_join()` các luồng đã tạo. Sau đó mới đóng `listen_fd`,
+   fd I2C và các fd driver đã mở. Các fd đặt close-on-exec để tiến trình con
+   không giữ thiết bị sau khi gateway thoát.
 
 ## 3. Phân bổ GPIO và I2C
 
@@ -79,7 +88,7 @@ phép một lần mở đồng thời. LED và relay sẽ được đặt OFF kh
 
 ### 4.1. Nút Smart Config
 
-Driver sẽ nhận ngắt cạnh xuống khi nhấn và cạnh lên khi nhả. Em dự kiến chống
+Driver sẽ nhận ngắt cạnh xuống khi nhấn và cạnh lên khi nhả, chống
 dội 30 ms, lưu thời điểm cạnh nhấn ổn định theo đồng hồ monotonic và hẹn
 `delayed_work` tại mốc 5 giây. Nếu nút vẫn được giữ, driver phát một sự kiện
 `BTN_LONG_PRESS` ngay khi đủ ngưỡng. Nhả sớm sẽ hủy lần đo. Nếu work chạy
@@ -118,9 +127,24 @@ trạng thái để ứng dụng có thể đọc lại mức logic đã đặt.
    mạng này làm cấu hình hoạt động gần nhất và hiển thị SSID cùng IP trên OLED.
    Nếu cấu hình mới thất bại sau tối đa 30 giây, gateway sẽ quay lại AP.
 
+**Cách chờ kết nối và hủy lượt thử**
+
+`main` sẽ điều phối theo từng bước, gửi lệnh `systemctl --no-block` và kiểm tra
+trạng thái unit trước khi chuyển bước. Sau khi Station khởi động, `main` đặt
+hạn 30 giây cho cấu hình mới. Khoảng mỗi giây, luồng này gọi
+`wpa_cli -i wlan0 status` và kiểm tra IPv4 trên `wlan0`, loại IP còn sót của AP.
+Mỗi lệnh có thời hạn riêng. Giữa các bước, `main` chờ `queue_cond` tối đa 250 ms.
+Việc ghi file hoặc chờ lệnh có thể làm chậm một vòng xử lý. Luồng web vẫn có
+thể trả lời các client còn kết nối trong lúc Station chờ xác thực hoặc DHCP.
+
+Trước mỗi bước và trước khi công bố kết nối, `main` kiểm tra cờ `enter_ap`.
+Nếu có yêu cầu, `main` hủy lượt thử, tăng số phiên mạng, dừng DHCP client
+và Station rồi trở về bước 3 sau khi xác nhận đã dừng và gán IP AP.
+Kết quả đến muộn của phiên cũ sẽ bị bỏ qua, kể cả khi báo kết nối thành công.
+
 ## 6. Thiết kế webserver
 
-Em dự kiến dùng socket TCP cổng 8080, xử lý tuần tự từng kết nối HTTP.
+Dùng socket TCP cổng 8080, xử lý tuần tự từng kết nối HTTP.
 Trang cấu hình có hai ô nhập và nút kết nối. Trang điều khiển có bốn nút ON/OFF.
 
 | Route dự kiến | Xử lý |
@@ -129,8 +153,16 @@ Trang cấu hình có hai ô nhập và nút kết nối. Trang điều khiển 
 | `POST /wifi-config` | Chỉ nhận ở AP, kiểm tra form rồi gửi yêu cầu qua hàng đợi |
 | `POST /relay` | Chỉ nhận khi Station đã kết nối, kiểm tra ID và trạng thái rồi gọi trực tiếp `RELAY_SET` |
 
-Webserver sẽ cập nhật trạng thái relay sau khi ioctl thành công. Gửi lại
-cùng lệnh ON hoặc OFF sẽ giữ nguyên trạng thái đích.
+Form Wi-Fi dùng `application/x-www-form-urlencoded` với hai trường `ssid` và
+`password`. Webserver giữ chỗ cho cấu hình hợp lệ, gửi `202 Accepted` kèm trang
+chờ hướng dẫn chuyển về Wi-Fi nhà, rồi mới đưa dữ liệu cho `main`. Nếu gửi lỗi,
+webserver hủy chỗ giữ. Mã 202 chỉ xác nhận gateway đã tiếp nhận yêu cầu.
+
+Mỗi lần `accept()`, luồng web xử lý một request rồi đóng `client_fd` dù thành công,
+lỗi hay hết thời gian chờ. Luồng này dùng `poll()` có timeout để kiểm tra cờ dừng.
+Các POST relay được xử lý tuần tự qua ioctl trực tiếp, không chiếm hàng đợi Wi-Fi.
+Chỉ cập nhật trạng thái sau ioctl thành công. Gửi lại cùng lệnh ON/OFF sẽ giữ
+nguyên trạng thái đích.
 
 ## 7. Đồng bộ hoá và race condition
 
@@ -140,9 +172,32 @@ cùng lệnh ON hoặc OFF sẽ giữ nguyên trạng thái đích.
 | Hàng đợi từ nút và webserver | `queue_mutex` bảo vệ thao tác thêm/lấy và cờ đang xử lý cấu hình. `queue_cond` đánh thức `main` |
 | Lần giữ nút, chế độ nháy và ngõ ra relay | Mỗi driver dùng khóa riêng để phối hợp xử lý ngắt dạng threaded IRQ, work và ioctl tương ứng |
 
-Các luồng sẽ nhả khóa trước khi gọi ioctl, truyền I2C hoặc chờ service.
-Nếu người dùng yêu cầu vào AP khi đang thử Station, `main` sẽ hủy lượt thử và
-bỏ qua kết quả đến muộn của lượt đó.
+**Giới hạn hàng đợi và dữ liệu truyền**
+
+| Sự kiện | Dữ liệu dự kiến | Khi đã có yêu cầu |
+|---|---|---|
+| `ENTER_AP` | Một cờ `bool enter_ap` dành riêng cho nút | Gộp các lần nhấn trùng. Nút được ưu tiên và hủy cấu hình đang chờ |
+| `WIFI_CONFIG` | Một ô gồm `uint64_t request_id`, `uint64_t request_generation`, `char ssid[33]`, `char password[65]` và `bool open` | Nếu ô đang được giữ, đã xếp hàng hoặc đang xử lý, trả HTTP 409 ngay |
+
+Kiểm tra và giữ chỗ trong cùng một lần khóa `queue_mutex`. Khi có yêu cầu về AP,
+luồng nút tăng `request_id` để vô hiệu hóa chỗ giữ cũ. Luồng web chỉ được chuyển
+bản sao cấu hình nếu ID còn khớp. `main` kiểm tra lại phiên mạng và chế độ AP
+trước khi dùng dữ liệu. Bên giữ bản sao xóa mật khẩu khi xử lý xong hoặc hủy.
+
+**Đánh thức và kiểm tra điều kiện**
+
+- Luồng nút đặt `enter_ap` hoặc luồng web đặt `queued` sau khi sao chép xong
+  dữ liệu rồi đánh thức `main` qua `queue_cond`. Dưới `queue_mutex`, `main`
+  chờ trong vòng `while (!closed && !enter_ap && !queued)`. Hết hạn thì quay
+  lại kiểm tra mạng. Nếu nhiều sự kiện cùng đến, ưu tiên dừng, về AP rồi cấu hình.
+- Khi mạng thay đổi, `main` ghi chế độ, SSID và IP cùng lúc. Khi relay đổi,
+  web chỉ ghi các bit relay. Bên ghi tăng `version` và broadcast `state_cond`
+  dưới `state_mutex`. LED và OLED đọc bản đầu tiên rồi chờ trong vòng
+  `while (!stop && version == seen_version)`. Mỗi luồng giữ phiên bản riêng
+  để phát hiện thay đổi trong lúc xuất dữ liệu và xử lý được đánh thức giả.
+- Khi dừng, `main` đặt từng cờ và broadcast cả hai condition variable dưới
+  khóa tương ứng. Các luồng không giữ đồng thời hai mutex và nhả khóa trước
+  khi gọi ioctl, truyền I2C, ghi file hoặc chờ service.
 
 ## 8. Tình huống lỗi và cách xử lý dự kiến
 
@@ -176,9 +231,27 @@ Với mỗi ca, ghi thời điểm, thao tác, kết quả quan sát và log li�
 `journalctl -b -u smarthome-gateway.service` để đối chiếu log ứng dụng với
 trạng thái thực tế của nút, LED, relay và OLED.
 
-Nếu còn thời gian, dự kiến bổ sung tự thoát AP, xác thực trang relay,
-hiển thị trạng thái relay trên OLED và lưu lịch sử bật/tắt (P1-N1 đến P1-N4).
+Đo thời gian giữ nút bằng `ktime_get_ns()` trong kernel và tính timeout bằng
+`CLOCK_MONOTONIC` trong ứng dụng. Khi xuất log, thêm `--utc -o short-iso-precise`
+vào cả hai lệnh để đối chiếu thời điểm theo UTC. Không ghi mật khẩu vào log.
 
+**Các ca bổ sung đề xuất**
+
+| Mã nội bộ | Thao tác | Kết quả mong đợi |
+|---|---|---|
+| TC-P1-05a | Thử mạng mới có DHCP tạm tắt. Sau 10 giây ở trạng thái kết nối, giữ nút đủ 5 giây rồi bật lại DHCP | Gateway hủy lượt thử trước hạn 30 giây, dừng Station rồi phát lại AP. OLED giữ SSID AP dù có kết quả cũ đến muộn |
+| TC-P1-05b | Gửi hai form khi yêu cầu đầu còn chờ, sau đó giữ nút | Form thứ hai trả 409 nếu còn truy cập được AP. Nút vẫn được tiếp nhận và cấu hình cũ không ghi đè lượt mới |
+| TC-P1-11a | Bật một relay, yêu cầu vào AP rồi làm tiến trình dừng bất thường trong lúc chuyển mạng | Relay giữ ON khi chỉ đổi mạng, về OFF khi fd cuối đóng. Sau restart, kiểm tra PID mới và đối chiếu mask với ngõ ra |
+
+**Phần mở rộng dự kiến** nếu còn thời gian
+
+- P1-N1 sẽ đặt thời hạn AP 5 phút và thử lại mạng tốt gần nhất nếu không có form đang xử lý.
+- P1-N2 sẽ lưu thông tin đăng nhập riêng trong file quyền `0600`. Webserver
+  kiểm tra `Authorization` theo HTTP Basic cho trang Station và `POST /relay`,
+  trả 401 trước ioctl nếu thông tin sai hoặc thiếu. HTTP thuần không mã hóa thông tin này.
+- P1-N3 sẽ hiển thị bốn bit relay trên OLED. P1-N4 sẽ ghi thời điểm, ID và
+  trạng thái đích vào file lịch sử sau mỗi ioctl thành công.
+  
 ## 10. Rủi ro em thấy khó nhất trong project này
 
 Việc chuyển Soft AP và Station trên cùng `wlan0` khi người dùng
