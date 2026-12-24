@@ -18,53 +18,110 @@ Vẽ sơ đồ khối (có thể dùng ASCII art hoặc mô tả bằng gạch �
           | systemd (devlinux-gateway.svc)  |          |  Phone / Laptop Browser   |
           +----------------+----------------+          +-------------+-------------+
                            | start / SIGTERM                         | HTTP / TCP (:8080)
-                           v                                         |
-+====================================================================|=============+
-|                         MAIN PROCESS (smarthome_gateway)           |             |
-|                                                                    |             |
-|  +-----------------------+    +----------------------------+       |             |
-|  |      main thread      |    |        wifi_thread         |       |             |
-|  | - Init mutex/cond/dev |    | - cond_wait(wifi_cond)     |       |             |
-|  | - Spawn/Join threads  |    |   (timedwait 300s khi AP)  |       |             |
-|  | - Bắt SIGINT/SIGTERM  |    | - Đọc/ghi wifi.conf        |       |             |
-|  +-----------+-----------+    | - run_cmd() fork+execvp(): |       |             |
-|              | init           |   hostapd, dnsmasq,        |       |             |
-|              v                |   wpa_supplicant, dhclient |       |             |
-|  +----------------------------+--------------+-------------+       |             |
-|  |               Shared State (app_state_t struct)           |     |             |
-|  |  - mode, prev_mode (INIT/OFFLINE/CONNECTING/STA/SOFT_AP)  |     |             |
-|  |  - ssid, psk, ip_addr, ap_ssid, pending_cmd               |     |             |
-|  |  - relay_state[4], running                                |     |             |
-|  |  [Đồng bộ: state_mtx + wifi_cond + ui_cond]               |     |             |
-|  +------+---------------+---------------+---------------+----+     |             |
-|         ^               |               |               ^          |             |
-| signal  |   cond_wait   |   cond_wait   | signal        |          |             |
-| wifi_   |   (ui_cond)   |   (ui_cond)   | (wifi_cond)   |          |             |
-| cond    |  <-broadcast  |  <-broadcast  | / đọc state   |          v             |
-|  +------+-----+  +------+-----+  +------+-----+  +------+----------+-----------+ |
-|  | btn_thread |  | led_thread |  | oled_thread|  |      webserver_thread       | |
-|  |(giữ >= 5s) |  | (3 chế độ) |  |(SSID/IP/AP)|  |   (WiFi form + 4 Relays)    | |
-|  +------+-----+  +------+-----+  +------+-----+  +--------------+--------------+ |
-+=========|===============|===============|=======================|================+
-          | read()        | ioctl/write   | I2C write             | ioctl/write
- Userspace| (blocking)    |               |                       |
-----------+---------------+---------------+-----------------------+-----------------
- Kernel   |               |               |                       |
-          v               v               v                       v
-   +------------+  +------------+  +-------------+         +-------------+
-   |/dev/gw_btn |  |/dev/gw_led |  | /dev/i2c-1  |         |/dev/gw_relay|
-   |btn_driver.c|  |led_driver.c|  | I2C Driver  |         |relay_driver |
-   +------+-----+  +------+-----+  +------+------+         +------+------+
-          ^               |               |                       |
-     GPIO IRQ        GPIO Output       I2C Bus               4x GPIO Out
-   (DT Overlay)     (DT Overlay)     (0x3C/0x3D)            (DT Overlay)
-          |               v               v                       v
-     [ Button ]        [ LED ]     [ OLED SSD1306 ]         [ 4x Relays ]
+                           v                                         v
++======================================================================================+
+|                         MAIN PROCESS (smarthome_gateway)                             |
+|                                                                                      |
+|  +-----------------------+          +----------------------------------------+       |
+|  |      main thread      |          |              wifi_thread               |       |
+|  | - Init mutex/cond/dev |          | - cond_wait(wifi_cond)                 |       |
+|  | - Spawn/Join threads  |          |   (timedwait 300s khi ở Soft AP)       |       |
+|  | - sigwait(SIGINT/TERM)|          | - Atomic đọc/ghi wifi.conf             |       |
+|  +-----------+-----------+          | - run_cmd() fork+setpgid+execvp():     |       |
+|              | init / shutdown      |   hostapd, dnsmasq, wpa_supplicant,    |       |
+|              v                      |   dhclient (timeout + kill -pgid)      |       |
+|  +----------------------------------+-------------------+--------------------+       |
+|  |                  Shared State (app_state_t struct)                        |       |
+|  |  - mode, prev_mode (INIT / OFFLINE / CONNECTING / STATION / SOFT_AP)      |       |
+|  |  - ssid, psk, ip_addr, ap_ssid, pending_cmd, relay_state[4], running      |       |
+|  |  [Đồng bộ duy nhất: state_mtx + wifi_cond + ui_cond — không IPC ngoài]    |       |
+|  +------+---------------+---------------+-------------------------------+----+       |
+|         ^               |               |                               ^            |
+| signal  |   cond_wait   |   cond_wait   | signal(wifi_cond)             |            |
+| wifi_   |   (ui_cond)   |   (ui_cond)   | / đọc mode & relay_state      v            |
+| cond    |  <-broadcast  |  <-broadcast  |                    +----------+----------+ |
+|  +------+-----+  +------+-----+  +------+-----+              |  webserver_thread   | |
+|  | btn_thread |  | led_thread |  | oled_thread|              | (WiFi form +        | |
+|  |(giữ >= 5s) |  | (3 chế độ) |  |(SSID/IP/AP)|              |  4 Relays, :8080)   | |
+|  +------+-----+  +------+-----+  +------+-----+              +----------+----------+ |
++=========|===============|===============|===============================|============+
+          | poll/read()   | ioctl/write() | write() I2C                   | ioctl()
+ Userspace|               |               |                               |
+----------+---------------+---------------+-------------------------------+-------------
+ Kernel   |               |               |                               |
+          v               v               v                               v
+   +------------+  +------------+  +-------------+                 +-------------+
+   |/dev/gw_btn |  |/dev/gw_led |  | /dev/i2c-1  |                 |/dev/gw_relay|
+   |btn_driver.c|  |led_driver.c|  | I2C Driver  |                 |relay_driver |
+   +------+-----+  +------+-----+  +------+------+                 +------+------+
+          ^               |               |                               |
+     GPIO IRQ        GPIO Output       I2C Bus                       4x GPIO Out
+   (DT Overlay)     (DT Overlay)       (0x3C)                       (DT Overlay)
+          |               v               v                               v
+     [ Button ]        [ LED ]     [ OLED SSD1306 ]                 [ 4x Relays ]
 ```
 
-**Thứ tự khởi tạo (Startup) và kết thúc (Shutdown):**
-- *Startup:* `main` mở `/dev/gw_btn`, `/dev/gw_led`, `/dev/gw_relay`, `/dev/i2c-1` → khởi tạo `app_state_t`, `state_mtx`, `wifi_cond`, `ui_cond` → spawn theo thứ tự: `led_thread`, `oled_thread` (sẵn sàng hiển thị) → `wifi_thread` → `btn_thread` → `webserver_thread`.
-- *Shutdown (`SIGINT`/`SIGTERM`):* `main` khóa `state_mtx`, đặt `running = false` → gọi `pthread_cond_broadcast(&wifi_cond)` và `pthread_cond_broadcast(&ui_cond)` → `unlock` → gọi `shutdown()`/`close()` listening socket webserver để thoát `accept()` và ngắt `read()` blocking của `btn_thread` (cancel/close fd) → `pthread_join()` lần lượt cả 5 worker thread → đóng toàn bộ fd thiết bị → gọi `pthread_mutex_destroy()` và `pthread_cond_destroy()`.
+**Cơ chế giao tiếp (IPC):**
+- Không sử dụng IPC ngoài process (không dùng named pipe/FIFO, Unix socket hay message queue ngoài tiến trình); toàn bộ giao tiếp giữa 5 worker thread diễn ra trong **1 tiến trình duy nhất** qua bộ nhớ chia sẻ `app_state_t` được bảo vệ bởi `state_mtx`, `wifi_cond` và `ui_cond` (riêng 1 self-pipe nội bộ `shutdown_pipe[2]` chỉ dùng để đánh thức `poll()` của `btn_thread` khi thoát chương trình).
+- Trước khi `wifi_thread` gọi `fork()` trong `run_cmd()`, `state_mtx` **luôn đã được unlock**, và tiến trình con chỉ gọi hàm async-signal-safe `setpgid(0, 0)` + `execvp()` (hoặc `_exit(127)`), tuyệt đối không chạm vào `state_mtx`, `wifi_cond` hay `ui_cond`.
+
+**Thứ tự khởi tạo (Startup):**
+- `main` chặn `SIGINT`/`SIGTERM` bằng `pthread_sigmask(SIG_BLOCK, ...)` trước khi tạo thread (để mọi thread con thừa hưởng signal mask và chỉ `main` xử lý signal qua `sigwait()`) → tạo `shutdown_pipe[2]` → mở `/dev/gw_btn`, `/dev/gw_led`, `/dev/gw_relay`, `/dev/i2c-1` → khởi tạo `app_state_t`, `state_mtx`, `wifi_cond`, `ui_cond` → spawn **tuần tự**: `led_thread`, `oled_thread` (sẵn sàng hiển thị) → `wifi_thread` → `btn_thread` → `webserver_thread`.
+
+**Shutdown Sequence & Resource Cleanup (7 bước tuần tự):**
+Khi `systemd` gửi `SIGTERM` hoặc người dùng nhấn `Ctrl+C` (`SIGINT`), `main` nhận signal an toàn qua `sigwait()` (tránh gọi hàm không async-signal-safe như `pthread_mutex_lock()` bên trong async signal handler) và thực hiện đúng **7 bước tuần tự**:
+1. **Đặt cờ dừng:** Khóa `state_mtx`, đặt `g_state.running = false`, mở khóa `state_mtx`.
+2. **Đánh thức các thread chờ condition variable:** Gọi `pthread_cond_broadcast(&wifi_cond)` và `pthread_cond_broadcast(&ui_cond)` để `wifi_thread`, `led_thread`, `oled_thread` thoát khỏi `pthread_cond_wait()` / `pthread_cond_timedwait()`.
+3. **Ngắt các lời gọi blocking I/O:**
+   - Gọi **`shutdown(web_listen_fd, SHUT_RDWR)`** (trước khi `close()`) để `webserver_thread` lập tức thoát khỏi `accept()` blocking mà không bị treo.
+   - Ghi 1 byte vào `shutdown_pipe[1]` để `btn_thread` (đang `poll()` trên `{btn_fd, shutdown_pipe[0]}`) thoát vòng chờ sạch sẽ mà không cần dùng `pthread_cancel()`.
+4. **Join tuần tự toàn bộ 5 worker thread** theo thứ tự ngược lại với lúc khởi tạo (`webserver_thread` → `btn_thread` → `wifi_thread` → `led_thread` → `oled_thread`) bằng `pthread_join()` (có thể dùng `pthread_timedjoin_np()` timeout 5 giây làm lớp phòng hộ tránh treo vĩnh viễn nếu một thread gặp lỗi phần cứng).
+5. **Đóng toàn bộ File Descriptor (Userspace):** Sau khi mọi worker thread đã kết thúc hoàn toàn (đảm bảo không còn thread nào dùng FD), lần lượt gọi `close(web_listen_fd)`, `close(btn_fd)`, `close(led_fd)`, `close(relay_fd)`, `close(i2c_fd)`, `close(shutdown_pipe[0])`, `close(shutdown_pipe[1])`.
+6. **Giải phóng tài nguyên phần cứng (Kernel-space trong `remove()` của 3 driver):** Khi unload module (`rmmod`) hoặc unbind thiết bị, hàm `remove()` của từng driver hủy IRQ (`devm_free_irq`), dừng đồng bộ mọi kernel timer (`del_timer_sync`), đưa LED và 4 relay về mức OFF an toàn, hủy device node (`device_destroy`, `class_destroy`, `cdev_del`, `unregister_chrdev_region`), và giải phóng toàn bộ GPIO descriptor (các chân lấy bằng `devm_gpiod_get*` tự động được kernel thu hồi tương đương `gpiod_put()` / `gpiod_put_array()` qua cơ chế `devres`).
+7. **Hủy đồng bộ:** Gọi `pthread_cond_destroy(&wifi_cond)`, `pthread_cond_destroy(&ui_cond)`, `pthread_mutex_destroy(&state_mtx)`.
+
+```c
+/* Shutdown sequence trong main thread sau khi sigwait(&sigset, &sig) trả về */
+static void gateway_shutdown(void) {
+    pthread_mutex_lock(&state_mtx);
+    g_state.running = false;
+    pthread_mutex_unlock(&state_mtx);
+
+    /* 1. Đánh thức wifi_thread, led_thread, oled_thread */
+    pthread_cond_broadcast(&wifi_cond);
+    pthread_cond_broadcast(&ui_cond);
+
+    /* 2. Thoát accept() của webserver_thread và poll() của btn_thread */
+    if (web_listen_fd >= 0) {
+        shutdown(web_listen_fd, SHUT_RDWR);
+    }
+    if (shutdown_pipe[1] >= 0) {
+        uint8_t wake = 1;
+        (void)write(shutdown_pipe[1], &wake, sizeof(wake));
+    }
+
+    /* 3. Join tuần tự từng thread theo thứ tự ngược lúc khởi tạo */
+    pthread_join(tid_web, NULL);
+    pthread_join(tid_btn, NULL);
+    pthread_join(tid_wifi, NULL);
+    pthread_join(tid_led, NULL);
+    pthread_join(tid_oled, NULL);
+
+    /* 4. Đóng toàn bộ FD khi đã chắc chắn không còn thread sử dụng */
+    close_if_valid(&web_listen_fd);
+    close_if_valid(&btn_fd);
+    close_if_valid(&led_fd);
+    close_if_valid(&relay_fd);
+    close_if_valid(&i2c_fd);
+    close_if_valid(&shutdown_pipe[0]);
+    close_if_valid(&shutdown_pipe[1]);
+
+    /* 5. Hủy condvar và mutex */
+    pthread_cond_destroy(&wifi_cond);
+    pthread_cond_destroy(&ui_cond);
+    pthread_mutex_destroy(&state_mtx);
+}
+```
 
 ## 2. Danh sách Process/Thread (bắt buộc, liệt kê từng cái cụ thể)
 
@@ -73,9 +130,9 @@ Chương trình chạy dưới dạng **1 tiến trình chính** (`smarthome_gat
 | Tên | Loại (process/thread) | Vai trò | Tạo lúc nào | Kết thúc lúc nào | Giao tiếp với ai — qua kênh gì |
 |---|---|---|---|---|---|
 | `main` | process (main thread) | Khởi tạo `app_state_t`/mutex/cond, mở các device node, spawn 5 worker thread, chờ signal `SIGINT`/`SIGTERM` để shutdown an toàn | Khi `systemd` khởi chạy service lúc boot | Khi nhận `SIGTERM`/`SIGINT`, sau khi đặt `running = false`, đánh thức và `pthread_join()` hết các thread | Giao tiếp với `systemd` (signal); khởi tạo `app_state_t` dùng chung cho toàn bộ thread |
-| `btn_thread` | thread | `read()` blocking từ `/dev/gw_btn` chờ sự kiện nhấn giữ nút ≥ 5s; khi có sự kiện thì kích hoạt chuyển sang Soft AP | Lúc `main` khởi tạo | Khi `running == false` (hoặc bị cancel/close fd khi shutdown) | Đọc từ `btn_driver` (`/dev/gw_btn`); ghi `pending_cmd.type = CMD_ENTER_AP` vào `app_state_t` (qua `state_mtx`) và signal `wifi_cond` tới `wifi_thread` |
+| `btn_thread` | thread | `poll()` trên `{/dev/gw_btn, shutdown_pipe[0]}` và `read()` sự kiện nhấn giữ nút ≥ 5s; khi có sự kiện thì kích hoạt chuyển sang Soft AP | Lúc `main` khởi tạo | Khi `running == false` và nhận tín hiệu đánh thức qua `shutdown_pipe[0]` | Đọc từ `btn_driver` (`/dev/gw_btn`); ghi `pending_cmd.type = CMD_ENTER_AP` vào `app_state_t` (qua `state_mtx`) và signal `wifi_cond` tới `wifi_thread` |
 | `wifi_thread` | thread | Quản lý state machine WiFi: lúc khởi động đọc file cấu hình để tự kết nối lại; nhận lệnh từ `wifi_cond` (hoặc `timedwait` 300s khi ở Soft AP) để chuyển đổi Soft AP ↔ Station qua `run_cmd()` (`fork()+execvp()` với timeout); theo dõi kết nối & fallback về Soft AP nếu sai password | Lúc `main` khởi tạo | Khi `running == false` và được đánh thức qua `wifi_cond` | Nhận `pending_cmd` từ `btn_thread` và `webserver_thread` qua `app_state_t` + `wifi_cond`; cập nhật `mode`/`ssid`/`ip_addr` và broadcast `ui_cond` tới `led_thread` & `oled_thread`; đọc/ghi file `/etc/gateway/wifi.conf` và `/etc/wpa_supplicant/wpa_supplicant.conf` |
-| `led_thread` | thread | Theo dõi `mode` trong `app_state_t` (chờ `ui_cond`), gửi lệnh điều khiển chế độ LED (tắt / nháy 500ms / sáng liên tục) xuống `/dev/gw_led` ngay khi trạng thái thay đổi | Lúc `main` khởi tạo | Khi `running == false` và được đánh thức qua `ui_cond` | Đọc `mode` từ `app_state_t` (qua `state_mtx` + `ui_cond`); gửi `ioctl()`/`write()` tới `led_driver` (`/dev/gw_led`) |
+| `led_thread` | thread | Theo dõi `mode` trong `app_state_t` (chờ `ui_cond`), ánh xạ realtime xuống `/dev/gw_led`: `MODE_OFFLINE`/`MODE_SOFT_AP` → `LED_OFF`, `MODE_CONNECTING` → `LED_BLINK_500MS`, `MODE_STATION` → `LED_ON` | Lúc `main` khởi tạo | Khi `running == false` và được đánh thức qua `ui_cond` | Đọc `mode` từ `app_state_t` (qua `state_mtx` + `ui_cond`); gửi `ioctl()`/`write()` tới `led_driver` (`/dev/gw_led`) |
 | `oled_thread` | thread | Theo dõi `mode`, `ssid`, `ip_addr`, `ap_ssid` trong `app_state_t` (chờ `ui_cond`), vẽ lại màn hình OLED SSD1306 tương ứng 2 chế độ Station (SSID + IP) và Soft AP (AP SSID + IP AP) | Lúc `main` khởi tạo | Khi `running == false` và được đánh thức qua `ui_cond` | Đọc `mode`, `ssid`, `ip_addr`, `ap_ssid` từ `app_state_t` (qua `state_mtx` + `ui_cond`); ghi dữ liệu hiển thị qua `/dev/i2c-1` |
 | `webserver_thread` | thread | Lắng nghe socket TCP (port `8080`, `accept` blocking); phục vụ trang nhập WiFi khi ở Soft AP và trang điều khiển 4 relay khi ở Station (không gọi lệnh hệ thống) | Lúc `main` khởi tạo | Khi `running == false` (đóng listening socket để thoát `accept`) | Đọc `mode`, `relay_state[4]` từ `app_state_t`; ghi `pending_cmd` (`CMD_CONNECT_STA`, `ssid`, `psk`) + signal `wifi_cond` tới `wifi_thread`; gọi `ioctl()` tới `relay_driver` (`/dev/gw_relay`) và cập nhật `relay_state[4]` |
 
@@ -147,24 +204,34 @@ Tất cả 3 driver đều là **Platform Driver + Character Device** (`cdev` / 
         `btn_thread` ngay lập tức (không cần chờ người dùng nhả tay).
 - File operations:
   + open() / release(): cho phép mở thiết bị, lưu private data.
-  + read(): chặn bằng `wait_event_interruptible(btn_wq, long_press_event != 0)`. Khi có sự kiện,
+  + read(): chặn bằng `wait_event_interruptible(btn_wq, long_press_event != 0 || removing)`. Khi có sự kiện,
     reset cờ và trả về userspace 1 byte/event code (VD: `BTN_EVENT_SMARTCONFIG = 1`).
-  + write() / ioctl(): không cần thiết (trả về -EINVAL / hoặc `ioctl` đọc trạng thái hiện tại để test).
+  + poll(): dùng `poll_wait(filp, &btn_wq, wait)` trả `EPOLLIN` khi có sự kiện, giúp `btn_thread` chờ song song
+    với `shutdown_pipe[0]` để thoát sạch khi shutdown.
+  + write() / ioctl(): `write()` trả `-EINVAL`; `ioctl()` hỗ trợ `BTN_IOC_GET_STATE` để kiểm thử.
+- Cleanup trong `remove()`: đặt `removing = true` dưới `spinlock`, gọi `devm_free_irq()`, `del_timer_sync()`
+  cho cả `debounce_timer` và `hold_timer`, `wake_up_interruptible_all(&btn_wq)`, hủy char device (`device_destroy`,
+  `class_destroy`, `cdev_del`, `unregister_chrdev_region`); GPIO tự động giải phóng qua `devm_gpiod_get()` (`gpiod_put()`).
 
 2. Driver LED trạng thái — led_driver.c (/dev/gw_led)
 - Cơ chế nháy 500ms: dùng kernel `timer_list` (`blink_timer`) trong driver để đảo mức LED mỗi 250ms
   (chu kỳ 500ms: 250ms ON / 250ms OFF), giúp nhịp nháy chính xác và userspace không phải loop sleep.
 - Hỗ trợ 3 chế độ (enum): `LED_OFF = 0`, `LED_ON = 1`, `LED_BLINK_500MS = 2`.
+  Ánh xạ trạng thái WiFi: `MODE_OFFLINE` / `MODE_SOFT_AP` -> `LED_OFF`; `MODE_CONNECTING` -> `LED_BLINK_500MS`;
+  `MODE_STATION` -> `LED_ON`.
 - File operations:
   + open() / release(): cấp quyền truy cập device, bảo vệ bằng `mutex` nội bộ trong driver.
   + ioctl():
       * `LED_IOC_SET_MODE`: nhận mode (0/1/2).
-        - `LED_OFF`: hủy `blink_timer`, `gpiod_set_value(led_gpiod, 0)`.
-        - `LED_ON`: hủy `blink_timer`, `gpiod_set_value(led_gpiod, 1)`.
+        - `LED_OFF`: hủy `blink_timer` (`del_timer_sync`), `gpiod_set_value(led_gpiod, 0)`.
+        - `LED_ON`: hủy `blink_timer` (`del_timer_sync`), `gpiod_set_value(led_gpiod, 1)`.
         - `LED_BLINK_500MS`: bật `blink_timer` chu kỳ 250ms/nửa chu kỳ.
       * `LED_IOC_GET_MODE`: trả về mode hiện tại của LED.
   + write(): hỗ trợ ghi chuỗi `"0"`, `"1"`, `"2"` (tiện test nhanh bằng `echo` từ shell).
   + read(): trả về chuỗi mode hiện tại (`"0\n"`, `"1\n"`, `"2\n"`).
+- Cleanup trong `remove()`: đặt `removing = true`, gọi `del_timer_sync(&blink_timer)`, tắt LED (`gpiod_set_value(0)`),
+  hủy char device (`device_destroy`, `class_destroy`, `cdev_del`, `unregister_chrdev_region`), `mutex_destroy()`;
+  GPIO tự động giải phóng qua `devm_gpiod_get()` (`gpiod_put()`).
 
 3. Driver 4 Relay — relay_driver.c (/dev/gw_relay)
 - Lấy mảng 4 chân GPIO từ Device Tree bằng `devm_gpiod_get_array(dev, "relay", GPIOD_OUT_LOW)`
@@ -179,6 +246,9 @@ Tất cả 3 driver đều là **Platform Driver + Character Device** (`cdev` / 
       * `RELAY_IOC_GET_ALL`: trả về bitmask trạng thái cả 4 relay.
   + write(): hỗ trợ định dạng `"<id> <state>"` (VD: `"2 1"` bật relay 2) để test độc lập bằng shell.
   + read(): trả về chuỗi trạng thái 4 relay (VD: `"0 1 0 0\n"`).
+- Cleanup trong `remove()`: tắt an toàn cả 4 relay về OFF, hủy char device (`device_destroy`, `class_destroy`,
+  `cdev_del`, `unregister_chrdev_region`), `mutex_destroy()`; 4 chân GPIO tự động giải phóng qua `devm_gpiod_get_array()`
+  (`gpiod_put_array()`).
 ```
 
 ## 5. Luồng Smart Config (Soft AP)
@@ -237,12 +307,38 @@ Tất cả 3 driver đều là **Platform Driver + Character Device** (`cdev` / 
    - Kiểm tra định kỳ mỗi 1 giây trong tối đa **20 giây**: gọi `wpa_cli -i wlan0 status` kiểm tra `wpa_state=COMPLETED` và đọc IPv4 trên `wlan0` (qua `getifaddrs()`).
    - **Nếu thành công:** lưu chính thức vào `/etc/gateway/wifi.conf`, cập nhật `ssid`/`ip_addr`, đặt `mode = MODE_STATION`, broadcast `ui_cond` (**LED sáng liên tục**, **OLED hiển thị SSID + IP mới**).
 
-**Cách chuyển đổi `hostapd` ↔ `wpa_supplicant` & hàm wrapper `run_cmd()`:**
-Mọi lệnh hệ thống đều do `wifi_thread` gọi qua hàm wrapper **`int run_cmd(char *const argv[], int timeout_sec)`** sử dụng `fork()` + `execvp()` (không dùng `system()` để kiểm soát chính xác exit code và tránh lỗi shell injection khi SSID/password chứa ký tự đặc biệt):
-- `fork()`: tiến trình con gọi `execvp(argv[0], argv)`; nếu `execvp` thất bại gọi `_exit(127)`.
-- Tiến trình cha theo dõi bằng vòng lặp `waitpid(pid, &status, WNOHANG)` kết hợp đồng hồ đơn điệu `clock_gettime(CLOCK_MONOTONIC)` (ngủ ngắn 50ms mỗi vòng) đến tối đa `timeout_sec` (`10s` cho `systemctl`/`ip`, `20s` cho `dhclient`).
-- Nếu quá `timeout_sec`: gửi `kill(pid, SIGTERM)`, chờ 1 giây; nếu tiến trình con vẫn chưa thoát thì gửi `kill(pid, SIGKILL)`; cuối cùng gọi `waitpid(pid, &status, 0)` để thu dọn triệt để → **không bao giờ treo vô hạn và không để lại zombie process** (không cài `SIGCHLD` handler chung để tránh tranh chấp với `waitpid`).
+**Cách chuyển đổi `hostapd` ↔ `wpa_supplicant` & hàm wrapper `run_cmd()` (chống treo & chống zombie):**
+Mọi lệnh hệ thống đều do `wifi_thread` gọi qua hàm wrapper **`int run_cmd(char *const argv[], int timeout_sec)`** sử dụng `fork()` + `setpgid()` + `execvp()` (không dùng `system()` để kiểm soát chính xác exit code và tránh hoàn toàn shell injection khi SSID/password chứa ký tự đặc biệt):
+- `fork()`: tiến trình con lập tức gọi **`setpgid(0, 0)`** để tách thành process group riêng (`pgid == pid`) rồi gọi `execvp(argv[0], argv)`; nếu `execvp` thất bại gọi `_exit(127)`.
+- Tiến trình cha theo dõi bằng **vòng lặp `waitpid(pid, &status, WNOHANG)`** (mỗi vòng ngủ 50ms, so sánh với mốc `clock_gettime(CLOCK_MONOTONIC)`) đến tối đa `timeout_sec` (`10s` cho `systemctl`/`ip`, `20s` cho `dhclient`) để không bao giờ bỏ lỡ exit code.
+- Nếu quá `timeout_sec`: gửi **`kill(-pid, SIGTERM)`** tới toàn bộ process group (bao gồm cả subprocess do tiến trình con sinh ra như `dhclient-script`), tiếp tục vòng `waitpid(pid, &status, WNOHANG)` trong 1 giây; nếu vẫn chưa thoát thì gửi **`kill(-pid, SIGKILL)`** để cascade ngắt toàn bộ cây subprocess; cuối cùng luôn gọi `waitpid(pid, &status, 0)` để thu dọn triệt để → **không bao giờ treo vô hạn và không để lại zombie process** (không cài `SIGCHLD` handler chung hay `SIG_IGN` để tránh tranh chấp với `waitpid`).
 - Kiểm tra exit code chính xác: `WIFEXITED(status) ? WEXITSTATUS(status) : -1`.
+
+**Ghi file cấu hình an toàn (`safe_write_config()`) & sinh `wpa_supplicant.conf` chống injection:**
+- Mọi thao tác ghi `/etc/gateway/wifi.conf` và `/etc/wpa_supplicant/wpa_supplicant.conf` dùng helper **atomic write** với quyền `0600` (bảo vệ mật khẩu WiFi):
+```c
+static int safe_write_config(const char *path, const char *content, size_t len) {
+    char tmp_path[256];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return -1;
+    if (write_all(fd, content, len) < 0 || fsync(fd) < 0) {
+        close(fd);
+        unlink(tmp_path);
+        return -1;
+    }
+    if (close(fd) < 0 || rename(tmp_path, path) < 0) {
+        unlink(tmp_path);
+        return -1;
+    }
+    fsync_parent_dir(path); /* fsync() thư mục chứa file + sync() đảm bảo commit metadata */
+    sync();
+    return 0;
+}
+```
+- **Sinh `/etc/wpa_supplicant/wpa_supplicant.conf` an toàn:**
+  - Nếu WiFi có mật khẩu (`8 <= strlen(psk) <= 63`): gọi trực tiếp **`wpa_passphrase`** qua `fork()+execvp()` với `argv = {"wpa_passphrase", ssid, psk, NULL}` (không qua shell, không ghép chuỗi lệnh) và đọc stdout qua pipe để lấy block `network={...}` có sẵn PSK dạng hex 256-bit (không lưu plaintext password), sau đó ghi bằng `safe_write_config()`.
+  - Nếu WiFi mở (`psk` rỗng): escape nghiêm ngặt ký tự `\` thành `\\` và `"` thành `\"` trong `ssid`, ghi block `network={ ssid="<escaped>" key_mgmt=NONE }` bằng `safe_write_config()`.
 
 Luôn dừng hẳn service cũ trước khi bật service mới để không xung đột `wlan0`:
 - **Station → Soft AP:**
@@ -255,7 +351,7 @@ Luôn dừng hẳn service cũ trước khi bật service mới để không xun
   1. `systemctl stop dnsmasq`
   2. `systemctl stop hostapd`
   3. `ip addr flush dev wlan0`
-  4. Ghi cấu hình mới vào `/etc/wpa_supplicant/wpa_supplicant.conf` (atomic write)
+  4. Ghi cấu hình mới vào `/etc/wpa_supplicant/wpa_supplicant.conf` (qua `wpa_passphrase` + `safe_write_config()`)
   5. `systemctl start wpa_supplicant@wlan0`
   6. `dhclient wlan0` (`timeout_sec = 20`)
 
@@ -266,16 +362,18 @@ Luôn dừng hẳn service cũ trước khi bật service mới để không xun
   3. Ghi log lỗi chi tiết (lý do timeout/sai mật khẩu) ra `stderr`/journald.
 
 **Timeout tự thoát Soft AP (`P1-N1`, 5 phút = 300s):**
-- Khi ở `MODE_SOFT_AP`, `wifi_thread` chờ lệnh qua `pthread_cond_timedwait(&wifi_cond, &state_mtx, &deadline)` với `deadline = now + 300s` (reset lại deadline khi người dùng tương tác HTTP nếu cần).
+- Khi ở `MODE_SOFT_AP`, `wifi_thread` chờ lệnh qua `pthread_cond_timedwait(&wifi_cond, &state_mtx, &deadline)` với `deadline = now + 300s` (dùng `CLOCK_MONOTONIC` qua `pthread_condattr_setclock`, reset lại deadline khi người dùng tương tác HTTP nếu cần).
 - Nếu hết 5 phút mà không nhận được `POST /wifi-config` (`ETIMEDOUT` → xử lý như `CMD_AP_TIMEOUT`), `wifi_thread` tự động tắt `dnsmasq`/`hostapd` và khôi phục trạng thái trước đó: nếu tồn tại `/etc/gateway/wifi.conf` hợp lệ thì chuyển sang `MODE_CONNECTING` để kết nối lại WiFi cũ, ngược lại chuyển về `MODE_OFFLINE`.
+- *Kịch bản test manual kiểm chứng `P1-N1`:* Nhấn giữ nút ≥ 5s để vào Soft AP → không gửi `POST /wifi-config` → chờ đủ 300s (hoặc chạy binary với cờ `--ap-timeout 30` khi kiểm thử nhanh) → xác nhận qua CLI `systemctl is-active hostapd dnsmasq` trả `inactive`, log `journalctl` ghi nhận `AP timeout`, và gateway tự quay về `MODE_STATION` (nếu có `/etc/gateway/wifi.conf`) hoặc `MODE_OFFLINE` (LED tắt).
 
 ## 6. Thiết kế Webserver
 
-- **Giao thức:** Tự viết **HTTP/1.1 thô qua TCP socket thuần** (`socket`, `setsockopt(SO_REUSEADDR)`, `bind`, `listen`, `accept`, `recv`, `send`, `close`), lắng nghe trên `0.0.0.0:8080`, đặt `SO_RCVTIMEO` (5 giây) tránh client treo socket mãi. Không dùng framework web ngoài; HTML của 2 trang được nhúng trực tiếp dạng hằng chuỗi C.
+- **Giao thức & Quản lý bộ nhớ/FD kết nối:** Tự viết **HTTP/1.1 thô qua TCP socket thuần** (`socket`, `setsockopt(SO_REUSEADDR)`, `bind`, `listen`, `accept`, `recv`, `send`, `close`), lắng nghe trên `0.0.0.0:8080`, đặt cả `SO_RCVTIMEO = 5s` và `SO_SNDTIMEO = 5s` tránh client treo socket mãi. Không dùng framework web ngoài; HTML của 2 trang được nhúng trực tiếp dạng hằng chuỗi C. Mỗi kết nối dùng **buffer cố định trên stack** (`char req_buf[4096]`, không `malloc()` theo từng request) và luôn đóng `client_fd` tại một nhãn thoát duy nhất (`cleanup: close(client_fd);`) ở mọi nhánh thành công/lỗi → **không memory leak, không rò rỉ FD từ connection cũ**.
 - **Parser HTTP & validate URL-decode chặt chẽ:**
   - Tách request line lấy `METHOD` và `PATH`.
-  - Với `POST`: tìm header `Content-Length` (không phân biệt hoa/thường), parse số nguyên nghiêm ngặt: nếu `Content-Length > 4096` trả về **`413 Payload Too Large`**; nếu âm hoặc sai định dạng trả về **`400 Bad Request`**. Đọc vòng lặp cho đủ số byte body; parse `application/x-www-form-urlencoded` (tách `&`, `=`, decode `+` và `%XX`).
-  - Trong `url_decode()`: khi gặp ký tự `%`, bắt buộc còn ít nhất 2 ký tự tiếp theo và cả 2 đều thỏa `isxdigit()`; nếu gặp `%GG`, `%0` cụt ở cuối chuỗi, hoặc byte sau decode là ký tự điều khiển (`\0`, `\r`, `\n`) → từ chối ngay với **`400 Bad Request`**.
+  - Với `POST`: tìm header `Content-Length` (không phân biệt hoa/thường), parse số nguyên nghiêm ngặt: nếu `Content-Length > 4096` trả về **`413 Payload Too Large`**; nếu âm hoặc sai định dạng trả về **`400 Bad Request`**. Đọc vòng lặp cho đủ số byte body; parse `application/x-www-form-urlencoded` (tách từng cặp theo `&`, mỗi cặp phải có đúng 1 dấu `=` phân tách `key` và `value`; nếu xuất hiện `=` dư chưa encode trong phần giá trị hoặc cặp rỗng/trùng khóa → từ chối **`400 Bad Request`**).
+  - Trong `url_decode()`: khi gặp ký tự `%`, bắt buộc còn ít nhất 2 ký tự tiếp theo và cả 2 đều thỏa `isxdigit()`; nếu gặp `%GG`, `%0` cụt ở cuối chuỗi, ký tự `&`/`=`/`%` thô sai cú pháp, hoặc byte sau decode là ký tự điều khiển (`\0`, `\r`, `\n`, `< 0x20`, `0x7F`) → từ chối ngay với **`400 Bad Request`**.
+  - Với `POST /wifi-config`: bắt buộc body phải chứa **đủ cả 2 khóa `ssid` và `password`** (`found_ssid && found_psk`; nếu thiếu bất kỳ khóa nào → trả ngay **`400 Bad Request`**; cho phép giá trị `password=` rỗng với WiFi mở nhưng không chấp nhận thiếu hoàn toàn khóa `password`).
   - Validate độ dài field sau khi decode: `1 <= strlen(ssid) <= 32`; `psk` rỗng (WiFi mở) hoặc `8 <= strlen(psk) <= 63` (chuẩn WPA/WPA2-PSK); sai quy tắc trả về **`400 Bad Request`**.
   - Mọi response đều trả đủ status line, `Content-Type`, `Content-Length` chính xác và `Connection: close`.
 - **Route / Endpoint dự kiến:**
@@ -311,14 +409,18 @@ Toàn bộ dữ liệu chia sẻ giữa các thread được gom vào 1 struct d
 
 **Pseudo-code mẫu thứ tự Lock / Unlock:**
 ```c
-/* 1. btn_thread (producer): không giữ lock khi read() blocking /dev/gw_btn */
-if (read(btn_fd, &ev, sizeof(ev)) == sizeof(ev) && ev == BTN_EVENT_SMARTCONFIG) {
-    pthread_mutex_lock(&state_mtx);
-    if (g_state.mode != MODE_SOFT_AP) {
-        g_state.pending_cmd.type = CMD_ENTER_AP;
-        pthread_cond_signal(&wifi_cond);
+/* 1. btn_thread (producer): dùng poll() trên {btn_fd, shutdown_pipe[0]}, không giữ lock khi chờ */
+struct pollfd pfds[2] = { { .fd = btn_fd, .events = POLLIN }, { .fd = shutdown_pipe[0], .events = POLLIN } };
+if (poll(pfds, 2, -1) > 0 && (pfds[0].revents & POLLIN)) {
+    uint8_t ev = 0;
+    if (read(btn_fd, &ev, sizeof(ev)) == sizeof(ev) && ev == BTN_EVENT_SMARTCONFIG) {
+        pthread_mutex_lock(&state_mtx);
+        if (g_state.mode != MODE_SOFT_AP) {
+            g_state.pending_cmd.type = CMD_ENTER_AP;
+            pthread_cond_signal(&wifi_cond);
+        }
+        pthread_mutex_unlock(&state_mtx);
     }
-    pthread_mutex_unlock(&state_mtx);
 }
 
 /* 2. oled_thread (consumer copy-then-I/O): copy ra biến stack trước khi ghi I2C */
@@ -333,7 +435,9 @@ memcpy(local_ssid, g_state.ssid, sizeof(local_ssid));
 memcpy(local_ip, g_state.ip_addr, sizeof(local_ip));
 memcpy(local_ap_ssid, g_state.ap_ssid, sizeof(local_ap_ssid));
 pthread_mutex_unlock(&state_mtx);
-oled_render(i2c_fd, local_mode, local_ssid, local_ip, local_ap_ssid);
+if (oled_render(i2c_fd, local_mode, local_ssid, local_ip, local_ap_ssid) < 0) {
+    perror("oled_render"); /* lỗi I2C tạm thời: ghi log, bỏ qua khung hình, không crash */
+}
 
 /* 3. wifi_thread (consumer copy-then-exec): gọi run_cmd() ngoài vùng khóa */
 pthread_mutex_lock(&state_mtx);
@@ -359,15 +463,15 @@ handle_wifi_cmd(&local_cmd); // gọi run_cmd(argv, timeout_sec) ngoài lock
 | Tình huống | Cách xử lý dự kiến |
 |---|---|
 | Sai password wifi khi Smart Config | `wifi_thread` chờ tối đa 20s kiểm tra `wpa_cli status`; nếu không đạt `COMPLETED`/không có IP → dừng `wpa_supplicant@wlan0`, không lưu cấu hình sai, tự quay lại chế độ **Soft AP** (LED tắt, OLED hiện lại AP SSID) để người dùng nhập lại |
-| Mất điện giữa lúc đang ghi file cấu hình wifi | Dùng kỹ thuật **atomic write**: ghi dữ liệu ra file tạm (`/etc/gateway/wifi.conf.tmp`), gọi `fflush()` + `fsync(fd)` + `close(fd)`, sau đó gọi `rename()` đè lên file chính và `fsync()` thư mục chứa file; tránh file bị cắt cụt (corrupt) khi sập nguồn đột ngột |
-| Webserver nhận request không hợp lệ | Kiểm tra `Content-Length > 4096` trả **`413 Payload Too Large`**, đặt `SO_RCVTIMEO = 5s` chống slowloris/client treo; từ chối URL-decode lỗi (`%GG`, `%0` cụt ở cuối), ký tự `\r\n`/`\0` injection, `SSID` rỗng hoặc `> 32` byte, `PSK` sai độ dài (khác rỗng và ngoài `8..63` byte), hoặc `relay id` ngoài `1..4` bằng **`400 Bad Request`**; sai path/method trả `404`/`405`, đóng `client_fd` và tiếp tục phục vụ request kế tiếp không crash |
-| Ở chế độ Soft AP quá lâu không ai cấu hình (5 phút) | `pthread_cond_timedwait` hết hạn (300s) → tự động tắt `dnsmasq`/`hostapd`, khôi phục kết nối từ `/etc/gateway/wifi.conf` nếu có hoặc chuyển về `MODE_OFFLINE` (`P1-N1`) |
-| Lệnh hệ thống (`dhclient`, `systemctl`) bị treo lâu | `run_cmd(argv, timeout_sec)` theo dõi bằng `waitpid(..., WNOHANG)` và tự ngắt tiến trình con sau timeout (`SIGTERM` → chờ 1s → `SIGKILL` → `waitpid`), giúp tránh treo `wifi_thread` và không sinh zombie process |
+| Mất điện giữa lúc đang ghi file cấu hình wifi | Dùng hàm `safe_write_config()` (Mục 5): ghi file tạm (`/etc/gateway/wifi.conf.tmp`, mode `0600`), gọi `fsync(fd)` → `close(fd)` → `rename()` đè lên file chính → `fsync()` thư mục chứa file + `sync()`; tránh file bị cắt cụt (corrupt) khi sập nguồn đột ngột |
+| Webserver nhận request không hợp lệ hoặc client ngắt đột ngột | Kiểm tra `Content-Length > 4096` trả **`413 Payload Too Large`**, đặt `SO_RCVTIMEO = 5s` & `SO_SNDTIMEO = 5s` chống slowloris; từ chối URL-decode lỗi (`%GG`, `%0` cụt, `=`/`&`/`%` thô chưa encode), thiếu khóa bắt buộc `ssid` hoặc `password` (hoặc khóa trùng), ký tự điều khiển `\r\n`/`\0`, `SSID` rỗng/`> 32` byte, `PSK` khác rỗng ngoài `8..63` byte, hoặc `relay id` ngoài `1..4` bằng **`400 Bad Request`**; sai path/method trả `404`/`405`. Dùng buffer cố định trên stack (không `malloc()`) và luôn `close(client_fd)` ở mọi nhánh thoát → không leak RAM/FD |
+| Ở chế độ Soft AP quá lâu không ai cấu hình (5 phút) | `pthread_cond_timedwait` hết hạn (300s) → tự động tắt `dnsmasq`/`hostapd`, khôi phục kết nối từ `/etc/gateway/wifi.conf` nếu có hoặc chuyển về `MODE_OFFLINE` (`P1-N1`, có kịch bản test CLI ở Mục 5) |
+| Lệnh hệ thống (`dhclient`, `systemctl`) bị treo hoặc sinh subprocess con | `run_cmd(argv, timeout_sec)` gọi `setpgid(0, 0)` ở tiến trình con, theo dõi bằng vòng lặp `waitpid(pid, &status, WNOHANG)` (50ms/lần); khi quá timeout gửi `kill(-pid, SIGTERM)` → chờ 1s → `kill(-pid, SIGKILL)` (cascade ngắt toàn bộ cây subprocess) → `waitpid(pid, &status, 0)` thu dọn sạch, không treo và không sinh zombie process |
 | Nhấn giữ nút trong lúc relay đang bật | Nút nhấn chỉ kích hoạt chuyển chế độ WiFi (`CMD_ENTER_AP`), **không tự reset hay làm sai lệch trạng thái 4 relay đang bật** (driver nút nhấn và driver relay độc lập nhau; trong lúc ở Soft AP web không hiện trang relay, khi kết nối lại Station web hiển thị đúng trạng thái thực tế đọc từ `relay_state`/driver) |
 | Nhấn giữ nút khi đã ở chế độ Soft AP hoặc đang kết nối WiFi | Nếu đang ở `MODE_SOFT_AP` thì bỏ qua `CMD_ENTER_AP` (tránh restart `hostapd`/`dnsmasq` vô ích). Nếu đang ở `MODE_CONNECTING`, cho phép hủy quá trình kết nối đang treo và chuyển ngay về Soft AP |
-| SSID/Password chứa ký tự đặc biệt (`&`, `%`, `=`, `"`, `\`, khoảng trắng) | Webserver URL-decode đúng `%XX` và `+`; khi ghi `wpa_supplicant.conf` escape ký tự `"` và `\` (hoặc dùng `wpa_passphrase` qua `fork()+execvp()`, tuyệt đối không ghép chuỗi đưa vào `system()`) |
-| Tiến trình bị `kill -9` hoặc crash bất ngờ | `devlinux-gateway.service` cấu hình `Restart=always`, `RestartSec=3` để `systemd` tự khởi động lại; khi khởi động lại, chương trình dọn trạng thái dịch vụ WiFi sạch sẽ và tự khôi phục kết nối từ file cấu hình đã lưu |
-| Màn hình OLED I2C bị lỏng/mất kết nối tạm thời | `oled_thread` kiểm tra giá trị trả về của `write()` trên `/dev/i2c-1`; nếu lỗi chỉ ghi log cảnh báo và bỏ qua khung hình đó, không làm crash toàn bộ gateway |
+| SSID/Password chứa ký tự đặc biệt (`&`, `%`, `=`, `"`, `\`, khoảng trắng) | Webserver URL-decode đúng `%XX` và `+`; khi ghi `wpa_supplicant.conf` gọi trực tiếp `wpa_passphrase` qua `fork()+execvp()` (không qua shell) cho WPA2-PSK, hoặc escape `"`/`\` cho WiFi mở, sau đó ghi bằng `safe_write_config()` |
+| Tiến trình nhận `SIGTERM`/`SIGINT` hoặc bị `kill -9` | Khi `SIGTERM`/`SIGINT`: `main` bắt qua `sigwait()`, thực hiện đủ 7 bước Shutdown Sequence (Mục 1: đặt `running=false`, broadcast condvar, `shutdown(web_listen_fd, SHUT_RDWR)` + ghi `shutdown_pipe`, `pthread_join()` tuần tự, đóng toàn bộ FD, hủy mutex/cond). Khi `kill -9`/crash: `devlinux-gateway.service` (`Restart=always`, `RestartSec=3`) tự khởi động lại và khôi phục kết nối từ `/etc/gateway/wifi.conf` |
+| Màn hình OLED I2C bị lỏng/mất kết nối tạm thời | `oled_thread` luôn kiểm tra kết quả `write(i2c_fd, ...)`: `if (write(i2c_fd, buf, len) != (ssize_t)len) { perror("oled_write"); return -1; }` — chỉ ghi log cảnh báo và bỏ qua khung hình đó, tự vẽ lại ở lần cập nhật kế tiếp, không làm crash toàn bộ gateway |
 
 ## 9. Bảng đối chiếu Requirement Coverage
 
