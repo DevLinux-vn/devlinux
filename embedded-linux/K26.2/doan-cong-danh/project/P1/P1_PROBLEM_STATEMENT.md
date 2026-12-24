@@ -2,7 +2,7 @@
 
 **Thời lượng:** 4 tuần | **Độ khó:** Trung bình | **Nộp bài:** GitHub PR (hệ thống chấm điểm tự động `devlinux-reviewer`, ngưỡng ≥80 Pass / 60–79 Pass with revisions / <60 Fail)
 
-**Thiết bị:** Raspberry Pi Zero W thật.
+**Thiết bị:** Raspberry Pi Zero 3B thật.
 
 **Mô phỏng sản phẩm thật:** gateway nhà thông minh dạng Sonoff/Tuya Gateway — có cơ chế Smart Config (soft AP) để cấu hình wifi lần đầu, đèn báo trạng thái, màn hình hiển thị, và webserver điều khiển thiết bị.
 
