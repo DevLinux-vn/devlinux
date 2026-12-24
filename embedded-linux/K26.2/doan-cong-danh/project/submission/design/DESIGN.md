@@ -113,7 +113,7 @@ typedef struct {
 
 ## 3. Resource Mapping — GPIO / I2C
 
-Mapping chân dự kiến trên Raspberry Pi Zero W (tránh xung đột I2C1 `GPIO2/3`, UART `GPIO14/15`, SPI0 `GPIO7-11`). Toàn bộ chân GPIO không hardcode trong driver mà lấy qua Device Tree API (`devm_gpiod_get*`):
+Mapping chân dự kiến trên **Raspberry Pi 3 Model B (BCM2837, header 40-pin J8)** — tránh xung đột I2C1 `GPIO2/3`, UART `GPIO14/15`, SPI0 `GPIO7-11`. Toàn bộ chân GPIO không hardcode trong driver mà lấy qua Device Tree overlay (`compatible = "brcm,bcm2837", "brcm,bcm2835"`) thông qua `gpiod` API (`devm_gpiod_get*`):
 
 | Thiết bị | GPIO pin (dự kiến) | Cách khai báo | Ghi chú |
 |---|---|---|---|
